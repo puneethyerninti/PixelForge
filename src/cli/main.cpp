@@ -15,23 +15,32 @@ namespace {
 using namespace pixelforge::core;
 
 void printUsage() {
-    std::cout << "PixelForgeCLI v1.2.0 — Headless C++20 & Neural AI Image Studio\n\n"
+    std::cout << "PixelForgeCLI v2.0.0 — Headless C++20, DirectML GPU & Neural AI Image Studio\n\n"
               << "Usage:\n"
               << "  PixelForgeCLI --input <file|folder> [options]\n\n"
               << "Options:\n"
               << "  --input <path>        Input image file or folder (recursive)\n"
               << "  --output <dir>        Output directory (never overwrites originals)\n"
               << "  --format <fmt>        original | jpeg | png | webp (default: original)\n"
+              << "  --naming <pattern>    Output template (e.g. {name}_{w}x{h})\n"
               << "  --quality <1..100>    Lossy quality (default: 85)\n"
               << "  --max-kb <KB>         Target max file size in KB (auto-quality)\n"
               << "  --max-width <px>      Fit within max width\n"
               << "  --max-height <px>     Fit within max height\n"
               << "  --auto-enhance        Apply Lab CLAHE & vibrance boost\n"
+              << "  --filter <name>       vivid | golden | tealorange | matte | moody | bw | noir | neon | portra | sepia | tiktok\n"
+              << "  --skin-smooth <0..100> Beauty / skin smooth effect\n"
+              << "  --halation <0..100>   Dreamy highlight glow\n"
+              << "  --grain <0..100>      Analog film grain\n"
+              << "  --chromatic <0..100>  Chromatic RGB split\n"
               << "  --denoise <0..100>    Apply Non-Local Means denoising\n"
               << "  --sharpen <0..100>    Apply post-resize sharpening\n"
               << "  --ai-bg-remove        Neural AI background removal (RMBG-1.4)\n"
+              << "  --bg-blur <5..60>     Enable AI Portrait Bokeh background blur\n"
+              << "  --bg-splash           Enable AI Color Splash (Mono BG + Color Subject)\n"
               << "  --ai-upscale <2|4>    Neural AI super-resolution (Real-ESRGAN 2x/4x)\n"
               << "  --ai-blur-faces       Auto-detect & pixelate faces (YuNet AI)\n"
+              << "  --no-gpu              Force CPU ONNX inference instead of DirectML GPU\n"
               << "  --cutout              Classic GrabCut background removal\n"
               << "  --keep-exif           Preserve metadata when safe (default: strip)\n"
               << "  --threads <N>         Worker threads (default: auto)\n"
@@ -110,6 +119,43 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--cutout") {
             opts.cutout.enabled = true;
             opts.cutout.useNeuralAi = false;
+        } else if (arg == "--naming" && nextVal(val)) {
+            opts.namingTemplate = val;
+        } else if (arg == "--filter" && nextVal(val)) {
+            std::string lf = val;
+            std::transform(lf.begin(), lf.end(), lf.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (lf == "vivid") opts.enhance.filter = PhotoFilter::VividStudio;
+            else if (lf == "golden") opts.enhance.filter = PhotoFilter::GoldenHour;
+            else if (lf == "tealorange") opts.enhance.filter = PhotoFilter::TealOrange;
+            else if (lf == "matte") opts.enhance.filter = PhotoFilter::MatteFilm;
+            else if (lf == "moody") opts.enhance.filter = PhotoFilter::MoodyDark;
+            else if (lf == "bw") opts.enhance.filter = PhotoFilter::CrispBW;
+            else if (lf == "noir") opts.enhance.filter = PhotoFilter::NoirBW;
+            else if (lf == "neon") opts.enhance.filter = PhotoFilter::CyberNeon;
+            else if (lf == "portra") opts.enhance.filter = PhotoFilter::PortraWarm;
+            else if (lf == "sepia") opts.enhance.filter = PhotoFilter::VintageSepia;
+            else if (lf == "tiktok") opts.enhance.filter = PhotoFilter::TikTokPop;
+        } else if (arg == "--skin-smooth" && nextVal(val)) {
+            opts.enhance.fx.skinSmooth = std::stoi(val);
+        } else if (arg == "--halation" && nextVal(val)) {
+            opts.enhance.fx.halationGlow = std::stoi(val);
+        } else if (arg == "--grain" && nextVal(val)) {
+            opts.enhance.fx.filmGrain = std::stoi(val);
+        } else if (arg == "--chromatic" && nextVal(val)) {
+            opts.enhance.fx.chromaticAberration = std::stoi(val);
+        } else if (arg == "--bg-blur" && nextVal(val)) {
+            opts.cutout.enabled = true;
+            opts.cutout.useNeuralAi = true;
+            opts.cutout.backgroundMode = CutoutBackgroundMode::PortraitBokeh;
+            opts.cutout.backgroundBlurRadius = std::stoi(val);
+        } else if (arg == "--bg-splash") {
+            opts.cutout.enabled = true;
+            opts.cutout.useNeuralAi = true;
+            opts.cutout.backgroundMode = CutoutBackgroundMode::ColorSplash;
+        } else if (arg == "--no-gpu") {
+            opts.useGpuAi = false;
         } else if (arg == "--keep-exif") {
             opts.stripExif = false;
         } else if (arg == "--threads" && nextVal(val)) {

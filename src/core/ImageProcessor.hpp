@@ -31,6 +31,9 @@ struct ProcessingStageCache {
     std::string geomKey;
     cv::Mat geomMat;
 
+    std::string eraseKey;
+    cv::Mat erasedMat;
+
     std::string faceKey;
     std::vector<RedactionBox> faceBoxes;
 
@@ -47,6 +50,8 @@ struct ProcessingStageCache {
         sourceIdentity = nullptr;
         geomKey.clear();
         geomMat.release();
+        eraseKey.clear();
+        erasedMat.release();
         faceKey.clear();
         faceBoxes.clear();
         denoiseKey.clear();
@@ -93,7 +98,11 @@ public:
         const std::filesystem::path& outputDir,
         ImageFormat targetFormat,
         const std::string& suffix,
-        bool allowOverwrite);
+        bool allowOverwrite,
+        const std::string& namingTemplate = "{name}{suffix}",
+        int width = 0,
+        int height = 0,
+        std::size_t index = 0);
 
     /// Resolves ImageFormat::Original to a concrete output format based on source stats.
     [[nodiscard]] static ImageFormat resolveTargetFormat(ImageFormat requested, ImageFormat sourceFormat);

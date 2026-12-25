@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.0.0] - 2026-12-25
+### Added
+- **DirectML GPU Acceleration (`Microsoft.ML.OnnxRuntime.DirectML`)**:
+  - Automatic Windows GPU acceleration (with safe CPU fallback) for `Real-ESRGAN` super-resolution and `RMBG-1.4` background studio, plus `--no-gpu` CLI flag.
+- **Photoshop & Lightroom Grade Tools**:
+  - **7-Channel HSL Color Mixer**: Independent Hue, Saturation, and Luminance tuning across Red, Orange, Yellow, Green, Cyan, Blue, and Purple bands.
+  - **Interactive 5-Point Tone Curve (`ToneCurveWidget`)** & **Split Toning** (Shadows/Highlights hue, saturation, and balance).
+  - **Live RGB & Luminance Histogram (`HistogramWidget`)** updated in real time on preview renders.
+  - **Magic Spot Healing & Object Eraser Brush (`E`)**: Paint freehand brush strokes on canvas with multi-scale Telea inpainting + StageCache.
+  - **4-Corner Perspective Deskew (`P`)**: Visual quad handles to straighten skewed documents, whiteboards, and signage (`cv::warpPerspective`).
+  - **Rule-of-Thirds Alignment Grid Overlay**.
+- **CapCut & AI Background Studio (`RMBG-1.4` / `GrabCut` + `StageCache`)**:
+  - Instant background mode switching using cached cutout masks: **Transparent Cutout**, **DSLR Portrait Bokeh**, **Solid Studio Color**, **Studio Gradient**, **Custom Photo Background**, and **Color Splash (B&W Background)** + Subject Relight.
+  - **Creative FX Suite**: **Beauty / Skin Smooth**, **Dreamy Halation Glow**, **Analog Film Grain**, **Chromatic RGB Split**, and **Comic / Anime Ink Stylize**, plus 4 new filters (*Cyber Neon*, *Portra Warm*, *Vintage Sepia*, *TikTok Crisp Pop*).
+- **Workflow, Branding & Export Pro Features**:
+  - **PNG Logo Watermarks** (`Text`, `PNG Logo`, `Text + PNG Logo`) with scaling and 6 placement options.
+  - **Clipboard Paste (`Ctrl+V`) & Copy Result (`Ctrl+C`)**.
+  - **Custom Output Naming Templates** (`{name}`, `{suffix}`, `{w}`, `{h}`, `{fmt}`, `{idx}`) with strict non-overwrite enforcement.
+  - **Multi-Page PDF & 2×2 Contact Sheet Export** (`Qt6::PrintSupport`).
+  - **Non-Destructive Project Files (`.pxf`)** (JSON save/load) & **Dark / Clean Light Theme Switcher**.
+  - **Selective Queue Checkboxes** (`All` / `None`).
+
 ## [1.2.0] - 2026-12-24
 ### Added
 - **Offline Neural AI Engine (`AiEngine` powered by Microsoft ONNX Runtime v1.32.0)**:

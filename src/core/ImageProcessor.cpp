@@ -273,8 +273,35 @@ namespace {
 }
 
 [[nodiscard]] cv::Mat applyWatermark(const cv::Mat& img, const WatermarkOptions& opts) {
-    const std::string displayText = normalizeWatermarkText(opts.text);
-    if (!opts.enabled || displayText.empty() || img.empty()) {
+    if (!opts.enabled || img.empty()) {
+        return img;
+    }
+
+    const bool wantText = (opts.mode == WatermarkMode::Text || opts.mode == WatermarkMode::TextAndLogo);
+    const bool wantLogo = (opts.mode == WatermarkMode::ImageLogo || opts.mode == WatermarkMode::TextAndLogo);
+    const std::string displayText = wantText ? normalizeWatermarkText(opts.text) : std::string{};
+
+    cv::Mat logoMat;
+    if (wantLogo && !opts.logoPath.empty()) {
+        std::error_code ec;
+        const std::filesystem::path lp(
+            reinterpret_cast<const char8_t*>(opts.logoPath.data()),
+            reinterpret_cast<const char8_t*>(opts.logoPath.data() + opts.logoPath.size()));
+        if (std::filesystem::exists(lp, ec)) {
+            std::ifstream lf(lp, std::ios::binary | std::ios::ate);
+            if (lf) {
+                const auto sz = lf.tellg();
+                if (sz > 0 && sz < 32 * 1024 * 1024) {
+                    std::vector<uint8_t> buf(static_cast<std::size_t>(sz));
+                    lf.seekg(0);
+                    lf.read(reinterpret_cast<char*>(buf.data()), sz);
+                    logoMat = cv::imdecode(buf, cv::IMREAD_UNCHANGED);
+                }
+            }
+        }
+    }
+
+    if (displayText.empty() && logoMat.empty()) {
         return img;
     }
 
@@ -283,7 +310,6 @@ namespace {
         cv::cvtColor(base, base, cv::COLOR_GRAY2BGR);
     }
 
-    // Extract BGR overlay for clean OpenCV text drawing, then blend back
     cv::Mat overlay;
     if (base.channels() == 4) {
         cv::cvtColor(base, overlay, cv::COLOR_BGRA2BGR);
@@ -292,78 +318,155 @@ namespace {
     }
 
     const int minDim = std::min(overlay.cols, overlay.rows);
-    const double desiredTextPx = std::max(14.0, minDim * (std::clamp(opts.sizePercent, 1.0, 15.0) / 100.0));
-    const double fontScale = std::max(0.45, desiredTextPx / 22.0);
-    const int thickness = std::max(1, static_cast<int>(std::lround(fontScale * 1.8)));
-    const int fontFace = cv::FONT_HERSHEY_DUPLEX;
-
-    int baseline = 0;
-    const cv::Size textSize = cv::getTextSize(displayText, fontFace, fontScale, thickness, &baseline);
     const int margin = std::max(12, static_cast<int>(std::lround(minDim * 0.03)));
+    const double globalAlpha = std::clamp(opts.opacity, 0.05, 1.0);
 
-    const cv::Scalar shadowColor(0, 0, 0);
-    const cv::Scalar textColor(opts.b, opts.g, opts.r);
-    const int shadowShift = std::max(1, thickness);
+    // 1. Optional Image/PNG Logo Watermark
+    if (!logoMat.empty()) {
+        const int targetLogoW = std::max(16, static_cast<int>(
+            std::lround(minDim * std::clamp(opts.logoScalePercent, 3.0, 40.0) / 100.0)));
+        const double aspect = static_cast<double>(logoMat.rows) / std::max(1, logoMat.cols);
+        const int targetLogoH = std::max(8, static_cast<int>(std::lround(targetLogoW * aspect)));
+        cv::Mat resizedLogo;
+        cv::resize(logoMat, resizedLogo, cv::Size(targetLogoW, targetLogoH), 0, 0, cv::INTER_AREA);
 
-    auto drawAt = [&](cv::Point origin) {
-        cv::putText(overlay, displayText, origin + cv::Point(shadowShift, shadowShift),
-                    fontFace, fontScale, shadowColor, thickness, cv::LINE_AA);
-        cv::putText(overlay, displayText, origin,
-                    fontFace, fontScale, textColor, thickness, cv::LINE_AA);
-    };
+        auto stampLogoAt = [&](cv::Point tl) {
+            const cv::Rect dstRect = cv::Rect(tl.x, tl.y, resizedLogo.cols, resizedLogo.rows) &
+                                     cv::Rect(0, 0, overlay.cols, overlay.rows);
+            if (dstRect.width <= 0 || dstRect.height <= 0) return;
+            const cv::Rect srcRect(dstRect.x - tl.x, dstRect.y - tl.y, dstRect.width, dstRect.height);
+            cv::Mat dstRoi = overlay(dstRect);
+            cv::Mat srcRoi = resizedLogo(srcRect);
 
-    switch (opts.position) {
-        case WatermarkPosition::TopLeft:
-            drawAt(cv::Point(margin, margin + textSize.height));
-            break;
-        case WatermarkPosition::TopRight:
-            drawAt(cv::Point(std::max(margin, overlay.cols - textSize.width - margin),
-                             margin + textSize.height));
-            break;
-        case WatermarkPosition::BottomLeft:
-            drawAt(cv::Point(margin, std::max(textSize.height, overlay.rows - margin)));
-            break;
-        case WatermarkPosition::BottomRight:
-            drawAt(cv::Point(std::max(margin, overlay.cols - textSize.width - margin),
-                             std::max(textSize.height, overlay.rows - margin)));
-            break;
-        case WatermarkPosition::Center:
-            drawAt(cv::Point(std::max(0, (overlay.cols - textSize.width) / 2),
-                             std::max(textSize.height, (overlay.rows + textSize.height) / 2)));
-            break;
-        case WatermarkPosition::Tiled: {
-            const int stepX = std::max(textSize.width + margin * 3, overlay.cols / 3);
-            const int stepY = std::max(textSize.height + margin * 4, overlay.rows / 3);
-            int rowIdx = 0;
-            for (int y = margin + textSize.height; y < overlay.rows - margin / 2; y += stepY, ++rowIdx) {
-                const int stagger = (rowIdx % 2 == 1) ? stepX / 2 : 0;
-                for (int x = margin + stagger; x < overlay.cols - margin / 2; x += stepX) {
-                    drawAt(cv::Point(x, y));
+            for (int y = 0; y < dstRect.height; ++y) {
+                auto* dRow = dstRoi.ptr<cv::Vec3b>(y);
+                if (srcRoi.channels() == 4) {
+                    const auto* sRow = srcRoi.ptr<cv::Vec4b>(y);
+                    for (int x = 0; x < dstRect.width; ++x) {
+                        const float a = (sRow[x][3] / 255.0f) * static_cast<float>(globalAlpha);
+                        for (int c = 0; c < 3; ++c) {
+                            dRow[x][c] = static_cast<uint8_t>(std::lround(
+                                dRow[x][c] * (1.0f - a) + sRow[x][c] * a));
+                        }
+                    }
+                } else {
+                    cv::Mat bgrLogo;
+                    if (srcRoi.channels() == 1) cv::cvtColor(srcRoi, bgrLogo, cv::COLOR_GRAY2BGR);
+                    else bgrLogo = srcRoi;
+                    const auto* sRow = bgrLogo.ptr<cv::Vec3b>(y);
+                    const float a = static_cast<float>(globalAlpha);
+                    for (int x = 0; x < dstRect.width; ++x) {
+                        for (int c = 0; c < 3; ++c) {
+                            dRow[x][c] = static_cast<uint8_t>(std::lround(
+                                dRow[x][c] * (1.0f - a) + sRow[x][c] * a));
+                        }
+                    }
                 }
             }
-            break;
+        };
+
+        const int lw = resizedLogo.cols;
+        const int lh = resizedLogo.rows;
+        switch (opts.position) {
+            case WatermarkPosition::TopLeft:
+                stampLogoAt(cv::Point(margin, margin));
+                break;
+            case WatermarkPosition::TopRight:
+                stampLogoAt(cv::Point(std::max(margin, overlay.cols - lw - margin), margin));
+                break;
+            case WatermarkPosition::BottomLeft:
+                stampLogoAt(cv::Point(margin, std::max(margin, overlay.rows - lh - margin)));
+                break;
+            case WatermarkPosition::BottomRight:
+                stampLogoAt(cv::Point(std::max(margin, overlay.cols - lw - margin),
+                                      std::max(margin, overlay.rows - lh - margin)));
+                break;
+            case WatermarkPosition::Center:
+                stampLogoAt(cv::Point((overlay.cols - lw) / 2, (overlay.rows - lh) / 2));
+                break;
+            case WatermarkPosition::Tiled: {
+                const int stepX = std::max(lw + margin * 3, overlay.cols / 3);
+                const int stepY = std::max(lh + margin * 4, overlay.rows / 3);
+                int rowIdx = 0;
+                for (int y = margin; y < overlay.rows - margin / 2; y += stepY, ++rowIdx) {
+                    const int stagger = (rowIdx % 2 == 1) ? stepX / 2 : 0;
+                    for (int x = margin + stagger; x < overlay.cols - margin / 2; x += stepX) {
+                        stampLogoAt(cv::Point(x, y));
+                    }
+                }
+                break;
+            }
         }
     }
 
-    const double alpha = std::clamp(opts.opacity, 0.05, 1.0);
-    if (base.channels() == 4) {
-        cv::Mat baseBgr;
-        cv::cvtColor(base, baseBgr, cv::COLOR_BGRA2BGR);
-        cv::Mat blendedBgr;
-        cv::addWeighted(overlay, alpha, baseBgr, 1.0 - alpha, 0.0, blendedBgr);
+    // 2. Optional Text Watermark
+    if (!displayText.empty()) {
+        const double desiredTextPx = std::max(14.0, minDim * (std::clamp(opts.sizePercent, 1.0, 15.0) / 100.0));
+        const double fontScale = std::max(0.45, desiredTextPx / 22.0);
+        const int thickness = std::max(1, static_cast<int>(std::lround(fontScale * 1.8)));
+        const int fontFace = cv::FONT_HERSHEY_DUPLEX;
 
+        int baseline = 0;
+        const cv::Size textSize = cv::getTextSize(displayText, fontFace, fontScale, thickness, &baseline);
+        const cv::Scalar shadowColor(0, 0, 0);
+        const cv::Scalar textColor(opts.b, opts.g, opts.r);
+        const int shadowShift = std::max(1, thickness);
+
+        cv::Mat textOverlay = overlay.clone();
+        auto drawAt = [&](cv::Point origin) {
+            cv::putText(textOverlay, displayText, origin + cv::Point(shadowShift, shadowShift),
+                        fontFace, fontScale, shadowColor, thickness, cv::LINE_AA);
+            cv::putText(textOverlay, displayText, origin,
+                        fontFace, fontScale, textColor, thickness, cv::LINE_AA);
+        };
+
+        const int logoPadY = (!logoMat.empty()) ? std::max(12, static_cast<int>(std::lround(minDim * 0.02))) : 0;
+        switch (opts.position) {
+            case WatermarkPosition::TopLeft:
+                drawAt(cv::Point(margin, margin + textSize.height + (wantLogo && !logoMat.empty() ? logoPadY : 0)));
+                break;
+            case WatermarkPosition::TopRight:
+                drawAt(cv::Point(std::max(margin, textOverlay.cols - textSize.width - margin),
+                                 margin + textSize.height));
+                break;
+            case WatermarkPosition::BottomLeft:
+                drawAt(cv::Point(margin, std::max(textSize.height, textOverlay.rows - margin)));
+                break;
+            case WatermarkPosition::BottomRight:
+                drawAt(cv::Point(std::max(margin, textOverlay.cols - textSize.width - margin),
+                                 std::max(textSize.height, textOverlay.rows - margin)));
+                break;
+            case WatermarkPosition::Center:
+                drawAt(cv::Point(std::max(0, (textOverlay.cols - textSize.width) / 2),
+                                 std::max(textSize.height, (textOverlay.rows + textSize.height) / 2)));
+                break;
+            case WatermarkPosition::Tiled: {
+                const int stepX = std::max(textSize.width + margin * 3, textOverlay.cols / 3);
+                const int stepY = std::max(textSize.height + margin * 4, textOverlay.rows / 3);
+                int rowIdx = 0;
+                for (int y = margin + textSize.height; y < textOverlay.rows - margin / 2; y += stepY, ++rowIdx) {
+                    const int stagger = (rowIdx % 2 == 1) ? stepX / 2 : 0;
+                    for (int x = margin + stagger; x < textOverlay.cols - margin / 2; x += stepX) {
+                        drawAt(cv::Point(x, y));
+                    }
+                }
+                break;
+            }
+        }
+        cv::addWeighted(textOverlay, globalAlpha, overlay, 1.0 - globalAlpha, 0.0, overlay);
+    }
+
+    if (base.channels() == 4) {
         std::vector<cv::Mat> bgraChannels;
         cv::split(base, bgraChannels);
         std::vector<cv::Mat> bgrChannels;
-        cv::split(blendedBgr, bgrChannels);
+        cv::split(overlay, bgrChannels);
         bgrChannels.push_back(bgraChannels[3]); // Preserve original alpha
         cv::merge(bgrChannels, base);
         return base;
     }
 
-    cv::Mat blended;
-    cv::addWeighted(overlay, alpha, base, 1.0 - alpha, 0.0, blended);
-    return blended;
+    return overlay;
 }
 
 bool encodeBuffer(const cv::Mat& image,
@@ -628,6 +731,531 @@ double ImageProcessor::computeSsimPercent(const cv::Mat& reference, const cv::Ma
 }
 
 namespace {
+[[nodiscard]] cv::Mat applyPerspectiveDeskew(const cv::Mat& img, const PerspectiveOptions& opts) {
+    if (!opts.isModified() || img.empty() || img.cols < 16 || img.rows < 16) {
+        return img;
+    }
+
+    const float w = static_cast<float>(img.cols);
+    const float h = static_cast<float>(img.rows);
+    std::array<cv::Point2f, 4> srcPts{
+        cv::Point2f(std::clamp(opts.corners[0].x, 0.0f, 1.0f) * w, std::clamp(opts.corners[0].y, 0.0f, 1.0f) * h),
+        cv::Point2f(std::clamp(opts.corners[1].x, 0.0f, 1.0f) * w, std::clamp(opts.corners[1].y, 0.0f, 1.0f) * h),
+        cv::Point2f(std::clamp(opts.corners[2].x, 0.0f, 1.0f) * w, std::clamp(opts.corners[2].y, 0.0f, 1.0f) * h),
+        cv::Point2f(std::clamp(opts.corners[3].x, 0.0f, 1.0f) * w, std::clamp(opts.corners[3].y, 0.0f, 1.0f) * h)
+    };
+
+    const float widthTop = static_cast<float>(cv::norm(srcPts[1] - srcPts[0]));
+    const float widthBot = static_cast<float>(cv::norm(srcPts[2] - srcPts[3]));
+    const float heightLeft = static_cast<float>(cv::norm(srcPts[3] - srcPts[0]));
+    const float heightRight = static_cast<float>(cv::norm(srcPts[2] - srcPts[1]));
+
+    const int dstW = std::clamp(static_cast<int>(std::lround(std::max(widthTop, widthBot))), 16, img.cols * 2);
+    const int dstH = std::clamp(static_cast<int>(std::lround(std::max(heightLeft, heightRight))), 16, img.rows * 2);
+
+    const std::array<cv::Point2f, 4> dstPts{
+        cv::Point2f(0.0f, 0.0f),
+        cv::Point2f(static_cast<float>(dstW - 1), 0.0f),
+        cv::Point2f(static_cast<float>(dstW - 1), static_cast<float>(dstH - 1)),
+        cv::Point2f(0.0f, static_cast<float>(dstH - 1))
+    };
+
+    const cv::Mat M = cv::getPerspectiveTransform(srcPts.data(), dstPts.data());
+    cv::Mat warped;
+    cv::warpPerspective(img, warped, M, cv::Size(dstW, dstH), cv::INTER_CUBIC, cv::BORDER_REPLICATE);
+    return warped;
+}
+
+[[nodiscard]] cv::Mat applyMagicEraserInpaint(const cv::Mat& img, const EraseOptions& opts) {
+    if (!opts.enabled || opts.strokes.empty() || img.empty()) {
+        return img;
+    }
+
+    const int maxDim = std::max(img.cols, img.rows);
+    cv::Mat mask(img.size(), CV_8UC1, cv::Scalar(0));
+    double radiusAccum = 0.0;
+    int radiusCount = 0;
+
+    for (const auto& stroke : opts.strokes) {
+        if (stroke.points.empty()) continue;
+        const int ref = std::max(100, stroke.referenceDim);
+        const int pxRadius = std::clamp(
+            static_cast<int>(std::lround(static_cast<double>(stroke.radiusPx) * maxDim / ref)),
+            2, std::max(8, maxDim / 8));
+        radiusAccum += pxRadius;
+        ++radiusCount;
+
+        auto toPt = [&](const NormPoint2D& np) {
+            return cv::Point(
+                std::clamp(static_cast<int>(std::lround(np.x * img.cols)), 0, img.cols - 1),
+                std::clamp(static_cast<int>(std::lround(np.y * img.rows)), 0, img.rows - 1));
+        };
+
+        if (stroke.points.size() == 1) {
+            cv::circle(mask, toPt(stroke.points[0]), pxRadius, cv::Scalar(255), cv::FILLED, cv::LINE_AA);
+        } else {
+            for (std::size_t i = 1; i < stroke.points.size(); ++i) {
+                cv::line(mask, toPt(stroke.points[i - 1]), toPt(stroke.points[i]),
+                         cv::Scalar(255), pxRadius * 2, cv::LINE_AA);
+            }
+        }
+    }
+
+    if (cv::countNonZero(mask) == 0) {
+        return img;
+    }
+
+    cv::Mat alphaChannel;
+    cv::Mat bgr;
+    if (img.channels() == 4) {
+        std::vector<cv::Mat> ch;
+        cv::split(img, ch);
+        alphaChannel = ch[3];
+        cv::merge(std::vector<cv::Mat>{ch[0], ch[1], ch[2]}, bgr);
+    } else if (img.channels() == 1) {
+        cv::cvtColor(img, bgr, cv::COLOR_GRAY2BGR);
+    } else {
+        bgr = img;
+    }
+
+    const double avgRadius = radiusCount > 0 ? (radiusAccum / radiusCount) : 10.0;
+    const double inpaintRadius = std::clamp(avgRadius * 0.55, 3.0, 24.0);
+    cv::Mat inpainted;
+    cv::inpaint(bgr, mask, inpainted, inpaintRadius, cv::INPAINT_TELEA);
+
+    // Feathered boundary blend so the erased patch joins naturally
+    cv::Mat softMask;
+    cv::GaussianBlur(mask, softMask, cv::Size(7, 7), 0.0);
+    cv::Mat out = bgr.clone();
+    for (int y = 0; y < out.rows; ++y) {
+        const auto* srcRow = bgr.ptr<cv::Vec3b>(y);
+        const auto* inpRow = inpainted.ptr<cv::Vec3b>(y);
+        const auto* mRow = softMask.ptr<uint8_t>(y);
+        auto* dRow = out.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < out.cols; ++x) {
+            if (mRow[x] == 0) continue;
+            const float a = mRow[x] / 255.0f;
+            for (int c = 0; c < 3; ++c) {
+                dRow[x][c] = static_cast<uint8_t>(std::lround(srcRow[x][c] * (1.0f - a) + inpRow[x][c] * a));
+            }
+        }
+    }
+
+    if (!alphaChannel.empty()) {
+        std::vector<cv::Mat> ch;
+        cv::split(out, ch);
+        ch.push_back(alphaChannel);
+        cv::Mat bgra;
+        cv::merge(ch, bgra);
+        return bgra;
+    }
+    return out;
+}
+
+[[nodiscard]] cv::Mat applyCutoutBackgroundStudio(const cv::Mat& cutBgra,
+                                                const cv::Mat& originalSrc,
+                                                const CutoutOptions& opts) {
+    if (!opts.enabled || cutBgra.empty() || cutBgra.channels() != 4) {
+        return cutBgra;
+    }
+
+    std::vector<cv::Mat> fgCh;
+    cv::split(cutBgra, fgCh);
+    cv::Mat fgBgr;
+    cv::merge(std::vector<cv::Mat>{fgCh[0], fgCh[1], fgCh[2]}, fgBgr);
+    const cv::Mat& alpha = fgCh[3];
+
+    if (opts.subjectRelight != 0) {
+        const double gain = std::pow(2.0, std::clamp(opts.subjectRelight, -50, 50) / 50.0);
+        fgBgr.convertTo(fgBgr, -1, gain, 0.0);
+    }
+
+    if (opts.backgroundMode == CutoutBackgroundMode::Transparent) {
+        std::vector<cv::Mat> outCh{fgBgr};
+        cv::Mat merged;
+        std::vector<cv::Mat> bgrParts;
+        cv::split(fgBgr, bgrParts);
+        bgrParts.push_back(alpha);
+        cv::merge(bgrParts, merged);
+        return merged;
+    }
+
+    cv::Mat srcBgr;
+    if (originalSrc.channels() == 4) {
+        cv::cvtColor(originalSrc, srcBgr, cv::COLOR_BGRA2BGR);
+    } else if (originalSrc.channels() == 1) {
+        cv::cvtColor(originalSrc, srcBgr, cv::COLOR_GRAY2BGR);
+    } else {
+        srcBgr = originalSrc;
+    }
+    if (srcBgr.size() != cutBgra.size()) {
+        cv::resize(srcBgr, srcBgr, cutBgra.size(), 0, 0, cv::INTER_LINEAR);
+    }
+
+    cv::Mat backdrop(cutBgra.size(), CV_8UC3);
+    switch (opts.backgroundMode) {
+        case CutoutBackgroundMode::PortraitBokeh: {
+            int k = std::clamp(opts.backgroundBlurRadius, 3, 60) * 2 + 1;
+            if (k % 2 == 0) ++k;
+            cv::GaussianBlur(srcBgr, backdrop, cv::Size(k, k), 0.0);
+            break;
+        }
+        case CutoutBackgroundMode::SolidBackdrop: {
+            backdrop.setTo(cv::Scalar(opts.bgColor1B, opts.bgColor1G, opts.bgColor1R));
+            break;
+        }
+        case CutoutBackgroundMode::GradientBackdrop: {
+            const float cx = backdrop.cols * 0.5f;
+            const float cy = backdrop.rows * 0.45f;
+            for (int y = 0; y < backdrop.rows; ++y) {
+                auto* row = backdrop.ptr<cv::Vec3b>(y);
+                const float vy = static_cast<float>(y) / std::max(1, backdrop.rows - 1);
+                const float dy = (y - cy) / std::max(1.0f, cy);
+                for (int x = 0; x < backdrop.cols; ++x) {
+                    const float dx = (x - cx) / std::max(1.0f, cx);
+                    const float rad = std::clamp(std::sqrt(dx * dx + dy * dy) * 0.65f, 0.0f, 1.0f);
+                    const float t = std::clamp(vy * 0.55f + rad * 0.45f, 0.0f, 1.0f);
+                    row[x][0] = static_cast<uint8_t>(std::lround(opts.bgColor1B * (1.0f - t) + opts.bgColor2B * t));
+                    row[x][1] = static_cast<uint8_t>(std::lround(opts.bgColor1G * (1.0f - t) + opts.bgColor2G * t));
+                    row[x][2] = static_cast<uint8_t>(std::lround(opts.bgColor1R * (1.0f - t) + opts.bgColor2R * t));
+                }
+            }
+            break;
+        }
+        case CutoutBackgroundMode::CustomImage: {
+            cv::Mat customBg;
+            if (!opts.backgroundImagePath.empty()) {
+                std::error_code ec;
+                const std::filesystem::path p(
+                    reinterpret_cast<const char8_t*>(opts.backgroundImagePath.data()),
+                    reinterpret_cast<const char8_t*>(opts.backgroundImagePath.data() + opts.backgroundImagePath.size()));
+                if (std::filesystem::exists(p, ec)) {
+                    std::ifstream f(p, std::ios::binary | std::ios::ate);
+                    if (f) {
+                        const auto sz = f.tellg();
+                        if (sz > 0 && sz < 64 * 1024 * 1024) {
+                            std::vector<uint8_t> buf(static_cast<std::size_t>(sz));
+                            f.seekg(0);
+                            f.read(reinterpret_cast<char*>(buf.data()), sz);
+                            customBg = cv::imdecode(buf, cv::IMREAD_COLOR);
+                        }
+                    }
+                }
+            }
+            if (customBg.empty()) {
+                backdrop.setTo(cv::Scalar(opts.bgColor1B, opts.bgColor1G, opts.bgColor1R));
+            } else {
+                const double scale = std::max(
+                    static_cast<double>(cutBgra.cols) / customBg.cols,
+                    static_cast<double>(cutBgra.rows) / customBg.rows);
+                const int rw = std::max(cutBgra.cols, static_cast<int>(std::ceil(customBg.cols * scale)));
+                const int rh = std::max(cutBgra.rows, static_cast<int>(std::ceil(customBg.rows * scale)));
+                cv::Mat resizedBg;
+                cv::resize(customBg, resizedBg, cv::Size(rw, rh), 0, 0, cv::INTER_CUBIC);
+                const int cx = std::max(0, (rw - cutBgra.cols) / 2);
+                const int cy = std::max(0, (rh - cutBgra.rows) / 2);
+                backdrop = resizedBg(cv::Rect(cx, cy, cutBgra.cols, cutBgra.rows)).clone();
+            }
+            break;
+        }
+        case CutoutBackgroundMode::ColorSplash: {
+            cv::Mat gray;
+            cv::cvtColor(srcBgr, gray, cv::COLOR_BGR2GRAY);
+            cv::cvtColor(gray, backdrop, cv::COLOR_GRAY2BGR);
+            backdrop.convertTo(backdrop, -1, 0.92, -6.0);
+            break;
+        }
+        case CutoutBackgroundMode::Transparent:
+            break;
+    }
+
+    cv::Mat composited(cutBgra.size(), CV_8UC3);
+    for (int y = 0; y < composited.rows; ++y) {
+        const auto* fRow = fgBgr.ptr<cv::Vec3b>(y);
+        const auto* bRow = backdrop.ptr<cv::Vec3b>(y);
+        const auto* aRow = alpha.ptr<uint8_t>(y);
+        auto* dRow = composited.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < composited.cols; ++x) {
+            const float a = aRow[x] / 255.0f;
+            for (int c = 0; c < 3; ++c) {
+                dRow[x][c] = static_cast<uint8_t>(std::lround(bRow[x][c] * (1.0f - a) + fRow[x][c] * a));
+            }
+        }
+    }
+    return composited;
+}
+
+[[nodiscard]] cv::Mat applyToneCurveLut(const cv::Mat& bgr, const ToneCurveOptions& curve) {
+    if (curve.isIdentity() || bgr.empty()) {
+        return bgr;
+    }
+
+    cv::Mat lut(1, 256, CV_8UC1);
+    auto* p = lut.ptr<uint8_t>(0);
+
+    // Smooth monotonic cubic Hermite interpolation across the 5 points {0, 0.25, 0.50, 0.75, 1.0}
+    std::array<float, 5> yv = curve.points;
+    for (float& v : yv) {
+        v = std::clamp(v, 0.0f, 1.0f);
+    }
+
+    std::array<float, 5> slopes{};
+    slopes[0] = (yv[1] - yv[0]) * 4.0f;
+    slopes[1] = (yv[2] - yv[0]) * 2.0f;
+    slopes[2] = (yv[3] - yv[1]) * 2.0f;
+    slopes[3] = (yv[4] - yv[2]) * 2.0f;
+    slopes[4] = (yv[4] - yv[3]) * 4.0f;
+
+    for (int i = 0; i < 256; ++i) {
+        const float x = static_cast<float>(i) / 255.0f;
+        const int seg = std::clamp(static_cast<int>(x * 4.0f), 0, 3);
+        const float x0 = seg * 0.25f;
+        const float t = std::clamp((x - x0) / 0.25f, 0.0f, 1.0f);
+        const float t2 = t * t;
+        const float t3 = t2 * t;
+        const float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
+        const float h10 = t3 - 2.0f * t2 + t;
+        const float h01 = -2.0f * t3 + 3.0f * t2;
+        const float h11 = t3 - t2;
+        const float val = h00 * yv[seg] + h10 * 0.25f * slopes[seg] +
+                          h01 * yv[seg + 1] + h11 * 0.25f * slopes[seg + 1];
+        p[i] = static_cast<uint8_t>(std::clamp(std::lround(val * 255.0f), 0L, 255L));
+    }
+
+    cv::Mat out;
+    cv::LUT(bgr, lut, out);
+    return out;
+}
+
+[[nodiscard]] cv::Mat applyHslColorMixer(const cv::Mat& bgr, const HslMixerOptions& hsl) {
+    if (!hsl.hasAny() || bgr.empty()) {
+        return bgr;
+    }
+
+    // Center angles (degrees 0..360) for Red, Orange, Yellow, Green, Cyan, Blue, Purple
+    static constexpr std::array<float, 7> kHueCenters{0.0f, 30.0f, 60.0f, 120.0f, 180.0f, 240.0f, 290.0f};
+    static constexpr std::array<float, 7> kHueWidths{28.0f, 25.0f, 28.0f, 45.0f, 40.0f, 45.0f, 45.0f};
+
+    cv::Mat hls;
+    cv::cvtColor(bgr, hls, cv::COLOR_BGR2HLS);
+
+    for (int y = 0; y < hls.rows; ++y) {
+        auto* row = hls.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < hls.cols; ++x) {
+            const float sat01 = row[x][2] / 255.0f;
+            if (sat01 < 0.03f) continue;
+
+            const float deg = row[x][0] * 2.0f; // 0..360
+            float dHue = 0.0f;
+            float dSat = 0.0f;
+            float dLum = 0.0f;
+            for (std::size_t ch = 0; ch < 7; ++ch) {
+                if (hsl.channels[ch].isZero()) continue;
+                float diff = std::abs(deg - kHueCenters[ch]);
+                if (diff > 180.0f) diff = 360.0f - diff;
+                if (diff < kHueWidths[ch]) {
+                    const float w = 0.5f * (1.0f + std::cos(diff / kHueWidths[ch] * 3.14159265f));
+                    dHue += hsl.channels[ch].hue * w;
+                    dSat += hsl.channels[ch].sat * w;
+                    dLum += hsl.channels[ch].lum * w;
+                }
+            }
+
+            if (dHue != 0.0f || dSat != 0.0f || dLum != 0.0f) {
+                float nextDeg = std::fmod(deg + dHue + 360.0f, 360.0f);
+                const float satMask = std::min(1.0f, sat01 * 2.5f);
+                float nextL = (row[x][1] / 255.0f) + (dLum / 100.0f) * 0.35f * satMask;
+                float nextS = sat01 * (1.0f + dSat / 100.0f);
+                row[x][0] = static_cast<uint8_t>(std::clamp(std::lround(nextDeg * 0.5f), 0L, 179L));
+                row[x][1] = static_cast<uint8_t>(std::clamp(std::lround(nextL * 255.0f), 0L, 255L));
+                row[x][2] = static_cast<uint8_t>(std::clamp(std::lround(nextS * 255.0f), 0L, 255L));
+            }
+        }
+    }
+
+    cv::Mat out;
+    cv::cvtColor(hls, out, cv::COLOR_HLS2BGR);
+    return out;
+}
+
+[[nodiscard]] cv::Mat applySplitToning(const cv::Mat& bgr, const SplitToneOptions& st) {
+    if (!st.hasAny() || bgr.empty()) {
+        return bgr;
+    }
+
+    auto hueToRgb = [](float hueDeg) -> cv::Vec3f {
+        const float h = std::fmod(std::max(0.0f, hueDeg), 360.0f) / 60.0f;
+        const int idx = static_cast<int>(h) % 6;
+        const float f = h - static_cast<int>(h);
+        switch (idx) {
+            case 0: return cv::Vec3f(1.0f, f, 0.0f);
+            case 1: return cv::Vec3f(1.0f - f, 1.0f, 0.0f);
+            case 2: return cv::Vec3f(0.0f, 1.0f, f);
+            case 3: return cv::Vec3f(0.0f, 1.0f - f, 1.0f);
+            case 4: return cv::Vec3f(f, 0.0f, 1.0f);
+            default: return cv::Vec3f(1.0f, 0.0f, 1.0f - f);
+        }
+    };
+
+    const cv::Vec3f shRgb = hueToRgb(static_cast<float>(st.shadowHue));
+    const cv::Vec3f hiRgb = hueToRgb(static_cast<float>(st.highlightHue));
+    const float shStr = std::clamp(st.shadowSat, 0, 100) / 100.0f * 0.35f;
+    const float hiStr = std::clamp(st.highlightSat, 0, 100) / 100.0f * 0.35f;
+    const float pivot = 0.5f - (std::clamp(st.balance, -100, 100) / 100.0f) * 0.30f;
+
+    cv::Mat out = bgr.clone();
+    for (int y = 0; y < out.rows; ++y) {
+        auto* row = out.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < out.cols; ++x) {
+            const float b = row[x][0] / 255.0f;
+            const float g = row[x][1] / 255.0f;
+            const float r = row[x][2] / 255.0f;
+            const float lum = std::clamp(0.114f * b + 0.587f * g + 0.299f * r, 0.0f, 1.0f);
+
+            const float wSh = lum < pivot ? std::pow((pivot - lum) / std::max(0.05f, pivot), 1.3f) : 0.0f;
+            const float wHi = lum > pivot ? std::pow((lum - pivot) / std::max(0.05f, 1.0f - pivot), 1.3f) : 0.0f;
+
+            const float nb = b + wSh * shStr * (shRgb[2] - 0.5f) + wHi * hiStr * (hiRgb[2] - 0.5f);
+            const float ng = g + wSh * shStr * (shRgb[1] - 0.5f) + wHi * hiStr * (hiRgb[1] - 0.5f);
+            const float nr = r + wSh * shStr * (shRgb[0] - 0.5f) + wHi * hiStr * (hiRgb[0] - 0.5f);
+
+            row[x][0] = static_cast<uint8_t>(std::clamp(std::lround(nb * 255.0f), 0L, 255L));
+            row[x][1] = static_cast<uint8_t>(std::clamp(std::lround(ng * 255.0f), 0L, 255L));
+            row[x][2] = static_cast<uint8_t>(std::clamp(std::lround(nr * 255.0f), 0L, 255L));
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] cv::Mat applyCreativeFx(const cv::Mat& bgr, const CreativeFxOptions& fx) {
+    if (!fx.hasAny() || bgr.empty()) {
+        return bgr;
+    }
+
+    cv::Mat out = bgr.clone();
+
+    // 1. Portrait / CapCut Skin Smooth (Edge-preserving bilateral surface smoothing)
+    if (fx.skinSmooth > 0) {
+        const double str = std::clamp(fx.skinSmooth, 1, 100) / 100.0;
+        cv::Mat smoothed;
+        cv::bilateralFilter(out, smoothed, 9, 28.0 + str * 48.0, 24.0);
+        const double blend = str * 0.72;
+        cv::addWeighted(smoothed, blend, out, 1.0 - blend, 0.0, out);
+    }
+
+    // 2. CapCut / Illustration Comic Stylize
+    if (fx.comicStylize > 0) {
+        cv::Mat styled;
+        cv::stylization(out, styled, 45.0f, 0.35f);
+        const double blend = std::clamp(fx.comicStylize, 1, 100) / 100.0;
+        cv::addWeighted(styled, blend, out, 1.0 - blend, 0.0, out);
+    }
+
+    // 3. CapCut Chromatic Aberration / RGB Split
+    if (fx.chromaticAberration > 0 && out.cols > 16) {
+        const int shift = std::max(1, static_cast<int>(
+            std::lround((std::clamp(fx.chromaticAberration, 1, 100) / 100.0) * std::clamp(out.cols * 0.008, 2.0, 14.0))));
+        std::vector<cv::Mat> ch;
+        cv::split(out, ch);
+        cv::Mat bShift = ch[0].clone();
+        cv::Mat rShift = ch[2].clone();
+        for (int y = 0; y < out.rows; ++y) {
+            const auto* bSrc = ch[0].ptr<uint8_t>(y);
+            const auto* rSrc = ch[2].ptr<uint8_t>(y);
+            auto* bDst = bShift.ptr<uint8_t>(y);
+            auto* rDst = rShift.ptr<uint8_t>(y);
+            for (int x = 0; x < out.cols; ++x) {
+                bDst[x] = bSrc[std::clamp(x - shift, 0, out.cols - 1)];
+                rDst[x] = rSrc[std::clamp(x + shift, 0, out.cols - 1)];
+            }
+        }
+        ch[0] = bShift;
+        ch[2] = rShift;
+        cv::merge(ch, out);
+    }
+
+    // 4. Dreamy Halation / Highlight Bloom Glow
+    if (fx.halationGlow > 0) {
+        const float str = std::clamp(fx.halationGlow, 1, 100) / 100.0f;
+        cv::Mat bright(out.size(), CV_8UC3, cv::Scalar(0, 0, 0));
+        for (int y = 0; y < out.rows; ++y) {
+            const auto* sRow = out.ptr<cv::Vec3b>(y);
+            auto* dRow = bright.ptr<cv::Vec3b>(y);
+            for (int x = 0; x < out.cols; ++x) {
+                const float lum = (0.114f * sRow[x][0] + 0.587f * sRow[x][1] + 0.299f * sRow[x][2]) / 255.0f;
+                if (lum > 0.62f) {
+                    const float w = (lum - 0.62f) / 0.38f;
+                    dRow[x] = cv::Vec3b(
+                        static_cast<uint8_t>(sRow[x][0] * w),
+                        static_cast<uint8_t>(sRow[x][1] * w),
+                        static_cast<uint8_t>(sRow[x][2] * w));
+                }
+            }
+        }
+        const int blurK = std::max(15, (std::min(out.cols, out.rows) / 18) | 1);
+        cv::GaussianBlur(bright, bright, cv::Size(blurK, blurK), 0.0);
+        cv::addWeighted(out, 1.0, bright, str * 0.85, 0.0, out);
+    }
+
+    // 5. Analog Film Grain (Deterministic seeded organic luma grain)
+    if (fx.filmGrain > 0) {
+        const double sigma = 2.0 + (std::clamp(fx.filmGrain, 1, 100) / 100.0) * 18.0;
+        cv::RNG rng(0x50464752ULL);
+        cv::Mat noise(out.size(), CV_16SC1);
+        rng.fill(noise, cv::RNG::NORMAL, 0.0, sigma);
+        for (int y = 0; y < out.rows; ++y) {
+            auto* row = out.ptr<cv::Vec3b>(y);
+            const auto* nRow = noise.ptr<int16_t>(y);
+            for (int x = 0; x < out.cols; ++x) {
+                const int gVal = nRow[x];
+                row[x][0] = static_cast<uint8_t>(std::clamp(static_cast<int>(row[x][0]) + gVal, 0, 255));
+                row[x][1] = static_cast<uint8_t>(std::clamp(static_cast<int>(row[x][1]) + gVal, 0, 255));
+                row[x][2] = static_cast<uint8_t>(std::clamp(static_cast<int>(row[x][2]) + gVal, 0, 255));
+            }
+        }
+    }
+
+    return out;
+}
+
+[[nodiscard]] HistogramData computeHistogram(const cv::Mat& img) {
+    HistogramData hist{};
+    if (img.empty()) {
+        return hist;
+    }
+
+    const int stepY = std::max(1, img.rows / 480);
+    const int stepX = std::max(1, img.cols / 480);
+    const int ch = img.channels();
+
+    for (int y = 0; y < img.rows; y += stepY) {
+        const uint8_t* ptr = img.ptr<uint8_t>(y);
+        for (int x = 0; x < img.cols; x += stepX) {
+            uint8_t r = 0, g = 0, b = 0;
+            if (ch == 1) {
+                r = g = b = ptr[x];
+            } else {
+                b = ptr[x * ch + 0];
+                g = ptr[x * ch + 1];
+                r = ptr[x * ch + 2];
+            }
+            const uint8_t lum = static_cast<uint8_t>(std::clamp(
+                static_cast<int>(0.114f * b + 0.587f * g + 0.299f * r), 0, 255));
+            ++hist.red[r];
+            ++hist.green[g];
+            ++hist.blue[b];
+            ++hist.luma[lum];
+        }
+    }
+
+    uint32_t maxV = 1;
+    for (int i = 4; i < 252; ++i) { // Ignore extreme clipped spikes slightly so midtones stay readable
+        maxV = std::max({maxV, hist.red[i], hist.green[i], hist.blue[i], hist.luma[i]});
+    }
+    hist.maxChannelCount = maxV;
+    return hist;
+}
+
 [[nodiscard]] cv::Mat applyPrivacyRedaction(const cv::Mat& img,
                                           const RedactionOptions& opts,
                                           int cropOffsetX,
@@ -866,6 +1494,37 @@ namespace {
                     b = 0.065f + (mean + (b - mean) * 0.80f) * 0.92f + 0.025f;
                     break;
                 }
+                case PhotoFilter::CyberNeon: {
+                    const float sh = (1.0f - lum) * (1.0f - lum);
+                    const float hi = lum * lum;
+                    r = sCurve(r * 1.05f + 0.14f * hi + 0.06f * sh, 0.55f);
+                    g = sCurve(g * 0.94f + 0.05f * hi, 0.45f);
+                    b = sCurve(b * 1.12f + 0.16f * sh, 0.55f);
+                    break;
+                }
+                case PhotoFilter::PortraWarm: {
+                    const float mean = (r + g + b) / 3.0f;
+                    r = 0.03f + sCurve(mean + (r - mean) * 0.95f + 0.03f, 0.25f) * 0.96f;
+                    g = 0.028f + sCurve(mean + (g - mean) * 0.94f + 0.012f, 0.25f) * 0.96f;
+                    b = 0.032f + sCurve(mean + (b - mean) * 0.92f - 0.018f, 0.25f) * 0.95f;
+                    break;
+                }
+                case PhotoFilter::VintageSepia: {
+                    const float sr = std::min(1.0f, 0.393f * or_ + 0.769f * og + 0.189f * ob);
+                    const float sg = std::min(1.0f, 0.349f * or_ + 0.686f * og + 0.168f * ob);
+                    const float sb = std::min(1.0f, 0.272f * or_ + 0.534f * og + 0.131f * ob);
+                    r = 0.04f + sr * 0.92f;
+                    g = 0.035f + sg * 0.92f;
+                    b = 0.03f + sb * 0.90f;
+                    break;
+                }
+                case PhotoFilter::TikTokPop: {
+                    const float mean = (r + g + b) / 3.0f;
+                    r = sCurve(mean + (r - mean) * 1.32f + 0.015f, 0.55f);
+                    g = sCurve(mean + (g - mean) * 1.28f + 0.01f, 0.55f);
+                    b = sCurve(mean + (b - mean) * 1.34f + 0.02f, 0.55f);
+                    break;
+                }
                 case PhotoFilter::None:
                     break;
             }
@@ -882,12 +1541,14 @@ namespace {
 }
 
 [[nodiscard]] cv::Mat applyStudioEnhanceAndFilters(const cv::Mat& img, const EnhanceOptions& opts) {
-    // Check if any post-denoise enhancement or filter is active
+    // Check if any post-denoise enhancement, curve, HSL, split tone, filter, or FX is active
     const bool active = opts.autoEnhance || opts.exposureEv != 0.0 || opts.contrast != 0 ||
                         opts.highlights != 0 || opts.shadows != 0 || opts.vibrance != 0 ||
                         opts.warmth != 0 || opts.dehaze > 0 || opts.clarity > 0 ||
                         opts.deblur > 0 || opts.vignette != 0 ||
-                        (opts.filter != PhotoFilter::None && opts.filterIntensity > 0);
+                        (opts.filter != PhotoFilter::None && opts.filterIntensity > 0) ||
+                        opts.hsl.hasAny() || opts.splitTone.hasAny() ||
+                        !opts.curve.isIdentity() || opts.fx.hasAny();
     if (!active || img.empty()) {
         return img;
     }
@@ -1075,8 +1736,16 @@ namespace {
         cv::addWeighted(detailed, blend, bgr, 1.0 - blend, 0.0, bgr);
     }
 
+    // 6b. Tone Curve LUT + 7-Channel Photoshop HSL Color Mixer + Split Toning
+    bgr = applyToneCurveLut(bgr, opts.curve);
+    bgr = applyHslColorMixer(bgr, opts.hsl);
+    bgr = applySplitToning(bgr, opts.splitTone);
+
     // 7. Modern Color Filter / LUT Look
     bgr = applyPhotoFilter(bgr, opts.filter, opts.filterIntensity);
+
+    // 7b. CapCut & Portrait Creative FX (Skin Smooth, Halation, Grain, Chromatic Split, Comic)
+    bgr = applyCreativeFx(bgr, opts.fx);
 
     // 8. Smooth Radial Studio Vignette
     if (opts.vignette != 0) {
@@ -1220,8 +1889,16 @@ Result<ProcessedImage> ImageProcessor::processDecoded(const DecodedImage& source
     const auto startTime = std::chrono::steady_clock::now();
     report(3, "Preparing geometry...");
 
-    // 1. Crop + Rotate/Flip/Straighten (Geometry Stage)
-    const std::string geomKey =
+    // 1. Perspective 4-Corner Deskew + Crop + Rotate/Flip/Straighten (Geometry Stage)
+    std::string geomKey =
+        std::to_string(options.perspective.isModified()) + ":";
+    if (options.perspective.isModified()) {
+        for (const auto& pt : options.perspective.corners) {
+            geomKey += std::to_string(static_cast<int>(std::lround(pt.x * 1000.0f))) + "," +
+                       std::to_string(static_cast<int>(std::lround(pt.y * 1000.0f))) + ";";
+        }
+    }
+    geomKey += "|" +
         std::to_string(options.crop.enabled) + ":" +
         std::to_string(options.crop.x) + "," + std::to_string(options.crop.y) + "," +
         std::to_string(options.crop.width) + "x" + std::to_string(options.crop.height) + "|" +
@@ -1236,12 +1913,15 @@ Result<ProcessedImage> ImageProcessor::processDecoded(const DecodedImage& source
 
     if (stageCache && stageCache->geomKey == geomKey && !stageCache->geomMat.empty()) {
         working = stageCache->geomMat;
-        if (options.crop.enabled) {
+        if (options.crop.enabled && !options.perspective.isModified()) {
             cropOffsetX = options.crop.x;
             cropOffsetY = options.crop.y;
         }
     } else {
         working = source.pixels;
+        if (options.perspective.isModified()) {
+            working = applyPerspectiveDeskew(working, options.perspective);
+        }
         if (options.crop.enabled) {
             const CropRect& c = options.crop;
             if (c.width <= 0 || c.height <= 0 || c.x < 0 || c.y < 0 ||
@@ -1251,17 +1931,49 @@ Result<ProcessedImage> ImageProcessor::processDecoded(const DecodedImage& source
                     "Crop rectangle is out of image bounds or has non-positive dimensions.");
             }
             working = working(cv::Rect(c.x, c.y, c.width, c.height)).clone();
-            cropOffsetX = c.x;
-            cropOffsetY = c.y;
+            if (!options.perspective.isModified()) {
+                cropOffsetX = c.x;
+                cropOffsetY = c.y;
+            }
         }
         working = applyGeometryTransforms(working, options.resize);
         if (stageCache) {
             stageCache->geomKey = geomKey;
             stageCache->geomMat = working;
+            stageCache->eraseKey.clear();
             stageCache->faceKey.clear();
             stageCache->denoiseKey.clear();
             stageCache->cutoutKey.clear();
             stageCache->upscaleKey.clear();
+        }
+    }
+
+    if (isCancelled()) return Result<ProcessedImage>::fail(ErrorCode::Cancelled, "Processing cancelled.");
+
+    // 1b. Magic Spot Healing & Object Eraser Brush (cached)
+    std::string eraseKey = geomKey + "|er=off";
+    if (options.erase.enabled && !options.erase.strokes.empty()) {
+        eraseKey = geomKey + "|er=" + std::to_string(options.erase.strokes.size());
+        for (const auto& s : options.erase.strokes) {
+            eraseKey += ":" + std::to_string(s.radiusPx) + "," + std::to_string(s.points.size());
+            if (!s.points.empty()) {
+                eraseKey += "," + std::to_string(static_cast<int>(std::lround(s.points.front().x * 500.0f))) +
+                            "," + std::to_string(static_cast<int>(std::lround(s.points.back().y * 500.0f)));
+            }
+        }
+        if (stageCache && stageCache->eraseKey == eraseKey && !stageCache->erasedMat.empty()) {
+            working = stageCache->erasedMat;
+        } else {
+            report(6, "Healing / Erasing Brush Regions...");
+            working = applyMagicEraserInpaint(working, options.erase);
+            if (stageCache) {
+                stageCache->eraseKey = eraseKey;
+                stageCache->erasedMat = working;
+                stageCache->faceKey.clear();
+                stageCache->denoiseKey.clear();
+                stageCache->cutoutKey.clear();
+                stageCache->upscaleKey.clear();
+            }
         }
     }
 
@@ -1310,7 +2022,7 @@ Result<ProcessedImage> ImageProcessor::processDecoded(const DecodedImage& source
     if (isCancelled()) return Result<ProcessedImage>::fail(ErrorCode::Cancelled, "Processing cancelled.");
 
     // 3. Non-Local Means Denoising (cached so slider edits downstream stay instant)
-    const std::string denoiseKey = geomKey + "|" + redactKey + "|d=" + std::to_string(options.enhance.denoise);
+    const std::string denoiseKey = eraseKey + "|" + redactKey + "|d=" + std::to_string(options.enhance.denoise);
     if (options.enhance.denoise > 0) {
         if (stageCache && stageCache->denoiseKey == denoiseKey && !stageCache->denoisedMat.empty()) {
             working = stageCache->denoisedMat;
@@ -1328,43 +2040,59 @@ Result<ProcessedImage> ImageProcessor::processDecoded(const DecodedImage& source
 
     if (isCancelled()) return Result<ProcessedImage>::fail(ErrorCode::Cancelled, "Processing cancelled.");
 
-    // 4. Smart Subject Cutout (Neural AI RMBG-1.4 or Classic GrabCut — cached!)
+    // 4. Smart Subject Cutout & Background Studio (Neural AI RMBG-1.4 or Classic GrabCut — raw mask cached!)
     std::string cutoutKey = denoiseKey + "|cut=off";
     if (options.cutout.enabled) {
+        const cv::Mat preCutoutSrc = working;
         cutoutKey = denoiseKey + "|cut=" + std::to_string(options.cutout.useNeuralAi) + ":" +
+                    std::to_string(options.useGpuAi) + ":" +
                     std::to_string(options.cutout.featherRadius) + ":" +
                     std::to_string(options.cutout.insetPercent) + ":" +
                     std::to_string(options.cutout.iterations);
+        cv::Mat rawCutBgra;
         if (stageCache && stageCache->cutoutKey == cutoutKey && !stageCache->cutoutMat.empty()) {
-            working = stageCache->cutoutMat;
+            rawCutBgra = stageCache->cutoutMat;
         } else {
             report(25, options.cutout.useNeuralAi
                            ? "AI Background Removal (RMBG-1.4)..."
                            : "Removing Background (GrabCut)...");
             if (options.cutout.useNeuralAi) {
                 auto bgRes = AiEngine::removeBackground(
-                    working, options.cutout.featherRadius, options.modelsDir);
+                    working, options.cutout.featherRadius, options.modelsDir, options.useGpuAi);
                 if (!bgRes) {
                     return Result<ProcessedImage>::fail(
                         bgRes.error().code, bgRes.error().message);
                 }
-                working = std::move(bgRes.value());
+                rawCutBgra = std::move(bgRes.value());
             } else {
-                working = applySubjectCutout(working, options.cutout);
+                rawCutBgra = applySubjectCutout(working, options.cutout);
             }
             if (stageCache) {
                 stageCache->cutoutKey = cutoutKey;
-                stageCache->cutoutMat = working;
+                stageCache->cutoutMat = rawCutBgra;
                 stageCache->upscaleKey.clear();
             }
         }
+
+        working = applyCutoutBackgroundStudio(rawCutBgra, preCutoutSrc, options.cutout);
+        cutoutKey += "|bg=" + std::to_string(static_cast<int>(options.cutout.backgroundMode)) + ":" +
+                     std::to_string(options.cutout.backgroundBlurRadius) + ":" +
+                     std::to_string(options.cutout.subjectRelight) + ":" +
+                     std::to_string(options.cutout.bgColor1R) + "," +
+                     std::to_string(options.cutout.bgColor1G) + "," +
+                     std::to_string(options.cutout.bgColor1B) + ":" +
+                     std::to_string(options.cutout.bgColor2R) + "," +
+                     std::to_string(options.cutout.bgColor2G) + "," +
+                     std::to_string(options.cutout.bgColor2B) + ":" +
+                     options.cutout.backgroundImagePath;
     }
 
     if (isCancelled()) return Result<ProcessedImage>::fail(ErrorCode::Cancelled, "Processing cancelled.");
 
     // 5. AI Super-Resolution (2x / 4x Real-ESRGAN ONNX — cached!)
     if (options.aiUpscale.enabled) {
-        const std::string upKey = cutoutKey + "|up=" + std::to_string(options.aiUpscale.scaleFactor);
+        const std::string upKey = cutoutKey + "|up=" + std::to_string(options.aiUpscale.scaleFactor) +
+                                  "|gpu=" + std::to_string(options.useGpuAi);
         if (stageCache && stageCache->upscaleKey == upKey && !stageCache->upscaledMat.empty()) {
             working = stageCache->upscaledMat;
         } else {
@@ -1374,7 +2102,8 @@ Result<ProcessedImage> ImageProcessor::processDecoded(const DecodedImage& source
                 [&](int tilePct, const std::string& stage) {
                     const int mappedPct = 35 + (tilePct * 48) / 100;
                     report(mappedPct, stage);
-                });
+                },
+                options.useGpuAi);
             if (!upRes) {
                 return Result<ProcessedImage>::fail(
                     upRes.error().code, upRes.error().message);
@@ -1588,6 +2317,7 @@ Result<ProcessedImage> ImageProcessor::processDecoded(const DecodedImage& source
     output.originalStats = source.stats;
     output.originalMetadata = source.metadata;
     output.outputMetadata = MetadataInspector::inspect(encodedBytes);
+    output.histogram = computeHistogram(working);
     output.encodedBytes = std::move(encodedBytes);
     output.achievedQuality = achievedQuality;
     output.targetSizeUsed = targetSizeUsed;
@@ -1613,7 +2343,11 @@ Result<std::filesystem::path> ImageProcessor::buildSafeOutputPath(
     const std::filesystem::path& outputDir,
     ImageFormat targetFormat,
     const std::string& suffix,
-    bool allowOverwrite) {
+    bool allowOverwrite,
+    const std::string& namingTemplate,
+    int width,
+    int height,
+    std::size_t index) {
 
     const std::filesystem::path resolvedDir = outputDir.empty()
         ? inputPath.parent_path()
@@ -1621,15 +2355,45 @@ Result<std::filesystem::path> ImageProcessor::buildSafeOutputPath(
 
     const std::string ext = extensionForFormat(targetFormat);
     const std::string stem = inputPath.stem().string();
-    std::string effectiveSuffix;
-    for (char ch : suffix) {
-        if (ch != '/' && ch != '\\' && ch != ':' && ch != '*' &&
-            ch != '?' && ch != '"' && ch != '<' && ch != '>' && ch != '|') {
-            effectiveSuffix.push_back(ch);
+    auto sanitizeFilename = [](const std::string& raw) {
+        std::string clean;
+        for (char ch : raw) {
+            if (ch != '/' && ch != '\\' && ch != ':' && ch != '*' &&
+                ch != '?' && ch != '"' && ch != '<' && ch != '>' && ch != '|') {
+                clean.push_back(ch);
+            }
         }
-    }
+        return clean;
+    };
+
+    std::string effectiveSuffix = sanitizeFilename(suffix);
     if (effectiveSuffix.empty()) {
         effectiveSuffix = "_processed";
+    }
+
+    auto replaceAll = [](std::string& s, const std::string& from, const std::string& to) {
+        std::size_t pos = 0;
+        while ((pos = s.find(from, pos)) != std::string::npos) {
+            s.replace(pos, from.length(), to);
+            pos += to.length();
+        }
+    };
+
+    std::string fmtLower = formatToString(targetFormat);
+    std::transform(fmtLower.begin(), fmtLower.end(), fmtLower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+
+    std::string templatedBase = namingTemplate.empty() ? std::string("{name}{suffix}") : namingTemplate;
+    replaceAll(templatedBase, "{name}", stem);
+    replaceAll(templatedBase, "{suffix}", effectiveSuffix);
+    replaceAll(templatedBase, "{w}", width > 0 ? std::to_string(width) : std::string("origW"));
+    replaceAll(templatedBase, "{h}", height > 0 ? std::to_string(height) : std::string("origH"));
+    replaceAll(templatedBase, "{fmt}", fmtLower);
+    replaceAll(templatedBase, "{idx}", std::to_string(index + 1));
+    templatedBase = sanitizeFilename(templatedBase);
+    if (templatedBase.empty()) {
+        templatedBase = stem + effectiveSuffix;
     }
 
     std::error_code ec;
@@ -1645,14 +2409,19 @@ Result<std::filesystem::path> ImageProcessor::buildSafeOutputPath(
         return Result<std::filesystem::path>::ok(std::move(direct));
     }
 
-    std::filesystem::path candidate = resolvedDir / (stem + ext);
+    const bool customPatternUsed =
+        (!namingTemplate.empty() && namingTemplate != "{name}{suffix}");
+    std::filesystem::path candidate = customPatternUsed
+        ? (resolvedDir / (templatedBase + ext))
+        : (resolvedDir / (stem + ext));
+
     if (sameAsInput(candidate) || std::filesystem::exists(candidate, ec)) {
-        candidate = resolvedDir / (stem + effectiveSuffix + ext);
+        candidate = resolvedDir / (templatedBase + ext);
     }
 
     int counter = 1;
     while (sameAsInput(candidate) || std::filesystem::exists(candidate, ec)) {
-        candidate = resolvedDir / (stem + effectiveSuffix + "_" + std::to_string(counter) + ext);
+        candidate = resolvedDir / (templatedBase + "_" + std::to_string(counter) + ext);
         ++counter;
         if (counter > 10000) {
             return Result<std::filesystem::path>::fail(
@@ -1679,7 +2448,11 @@ Result<BatchItemResult> ImageProcessor::processAndSaveFile(const std::filesystem
 
     const ImageFormat targetFormat = processed.value().outputStats.format;
     auto outputPathResult = buildSafeOutputPath(
-        inputPath, outputDir, targetFormat, options.outputSuffix, options.allowOverwrite);
+        inputPath, outputDir, targetFormat, options.outputSuffix, options.allowOverwrite,
+        options.namingTemplate,
+        processed.value().outputStats.width,
+        processed.value().outputStats.height,
+        0);
     if (!outputPathResult) {
         return Result<BatchItemResult>::fail(
             outputPathResult.error().code,

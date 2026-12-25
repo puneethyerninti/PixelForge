@@ -1,11 +1,15 @@
 #pragma once
 
+#include "core/Types.hpp"
+
 #include <QImage>
 #include <QPoint>
 #include <QRect>
 #include <QString>
 #include <QVector>
 #include <QWidget>
+
+#include <array>
 
 namespace pixelforge::ui {
 
@@ -38,6 +42,19 @@ public:
     void setRedactMode(bool enabled);
     [[nodiscard]] bool isRedactMode() const noexcept { return redactMode_; }
 
+    void setEraseMode(bool enabled);
+    [[nodiscard]] bool isEraseMode() const noexcept { return eraseMode_; }
+    void setEraseBrushRadius(int radiusPx);
+    void setEraseStrokes(const QVector<core::EraseStroke>& strokes);
+    [[nodiscard]] QVector<core::EraseStroke> eraseStrokes() const noexcept { return eraseStrokes_; }
+
+    void setPerspectiveMode(bool enabled);
+    [[nodiscard]] bool isPerspectiveMode() const noexcept { return perspectiveMode_; }
+    void setPerspectiveCorners(const std::array<core::NormPoint2D, 4>& corners);
+    [[nodiscard]] std::array<core::NormPoint2D, 4> perspectiveCorners() const noexcept { return perspectiveCorners_; }
+
+    void setGridOverlay(bool enabled);
+
     void setRedactionBoxes(const QVector<QRect>& boxes);
     [[nodiscard]] QVector<QRect> redactionBoxes() const noexcept { return redactionBoxes_; }
 
@@ -55,6 +72,8 @@ public:
 signals:
     void cropRectEdited(const QRect& imageSpaceRect);
     void redactionBoxesChanged(const QVector<QRect>& boxes);
+    void eraseStrokesChanged(const QVector<pixelforge::core::EraseStroke>& strokes);
+    void perspectiveCornersChanged(const std::array<pixelforge::core::NormPoint2D, 4>& corners);
     void filesDropped(const QStringList& paths);
 
 protected:
@@ -115,6 +134,24 @@ private:
     bool drawingRedact_ = false;
     QPoint redactStartImg_;
     QRect redactCurrentBox_;
+
+    bool eraseMode_ = false;
+    int eraseBrushRadius_ = 18;
+    QVector<core::EraseStroke> eraseStrokes_;
+    bool drawingErase_ = false;
+    core::EraseStroke activeEraseStroke_;
+    QPointF hoverPos_{-100.0, -100.0};
+
+    bool perspectiveMode_ = false;
+    std::array<core::NormPoint2D, 4> perspectiveCorners_{
+        core::NormPoint2D{0.0f, 0.0f},
+        core::NormPoint2D{1.0f, 0.0f},
+        core::NormPoint2D{1.0f, 1.0f},
+        core::NormPoint2D{0.0f, 1.0f}
+    };
+    int activePerspectiveHandle_ = -1;
+
+    bool gridOverlay_ = false;
 };
 
 } // namespace pixelforge::ui

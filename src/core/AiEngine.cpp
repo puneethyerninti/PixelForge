@@ -1,15 +1,3 @@
-#include "core/AiEngine.hpp"
-
-#include <onnxruntime_cxx_api.h>
-
-#include <opencv2/imgproc.hpp>
-
-#include <algorithm>
-#include <array>
-#include <cmath>
-#include <memory>
-#include <mutex>
-
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -19,6 +7,21 @@
 #endif
 #include <windows.h>
 #endif
+
+#include "core/AiEngine.hpp"
+
+#include <onnxruntime_cxx_api.h>
+#ifdef PIXELFORGE_HAS_DIRECTML
+#include <dml_provider_factory.h>
+#endif
+
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <memory>
+#include <mutex>
 
 namespace pixelforge::core {
 namespace {
@@ -43,32 +46,64 @@ Ort::Env& sharedOrtEnv() {
     return env;
 }
 
-Ort::SessionOptions makeDefaultSessionOptions() {
+Ort::SessionOptions makeSessionOptions(bool useGpu) {
     Ort::SessionOptions opts;
     opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-    opts.SetIntraOpNumThreads(0); // Let ORT use optimal threads
+#ifdef PIXELFORGE_HAS_DIRECTML
+    if (useGpu) {
+        opts.DisableMemPattern();
+        opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+        if (OrtStatus* status = OrtSessionOptionsAppendExecutionProvider_DML(opts, 0)) {
+            Ort::GetApi().ReleaseStatus(status);
+            // Fall back cleanly to CPU execution options
+            Ort::SessionOptions cpuOpts;
+            cpuOpts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            cpuOpts.SetIntraOpNumThreads(0);
+            return cpuOpts;
+        }
+        return opts;
+    }
+#else
+    (void)useGpu;
+#endif
+    opts.SetIntraOpNumThreads(0); // Let ORT use optimal CPU threads
     return opts;
 }
 
-std::unique_ptr<Ort::Session> createSessionFromPath(const std::filesystem::path& modelPath) {
-    auto opts = makeDefaultSessionOptions();
+std::unique_ptr<Ort::Session> createSessionFromPath(const std::filesystem::path& modelPath, bool useGpu) {
+    if (useGpu) {
+        try {
+            auto gpuOpts = makeSessionOptions(true);
 #ifdef _WIN32
-    return std::make_unique<Ort::Session>(sharedOrtEnv(), modelPath.c_str(), opts);
+            return std::make_unique<Ort::Session>(sharedOrtEnv(), modelPath.c_str(), gpuOpts);
 #else
-    return std::make_unique<Ort::Session>(sharedOrtEnv(), modelPath.string().c_str(), opts);
+            return std::make_unique<Ort::Session>(sharedOrtEnv(), modelPath.string().c_str(), gpuOpts);
+#endif
+        } catch (const Ort::Exception&) {
+            // Gracefully fall back to CPU if DirectML EP rejects an op or device
+        }
+    }
+
+    auto cpuOpts = makeSessionOptions(false);
+#ifdef _WIN32
+    return std::make_unique<Ort::Session>(sharedOrtEnv(), modelPath.c_str(), cpuOpts);
+#else
+    return std::make_unique<Ort::Session>(sharedOrtEnv(), modelPath.string().c_str(), cpuOpts);
 #endif
 }
 
 struct CachedSession {
     std::mutex mutex;
     std::filesystem::path loadedPath;
+    bool loadedGpu = false;
     std::shared_ptr<Ort::Session> session;
 
-    std::shared_ptr<Ort::Session> getOrLoad(const std::filesystem::path& path) {
+    std::shared_ptr<Ort::Session> getOrLoad(const std::filesystem::path& path, bool useGpu) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (!session || loadedPath != path) {
-            session = std::shared_ptr<Ort::Session>(createSessionFromPath(path).release());
+        if (!session || loadedPath != path || loadedGpu != useGpu) {
+            session = std::shared_ptr<Ort::Session>(createSessionFromPath(path, useGpu).release());
             loadedPath = path;
+            loadedGpu = useGpu;
         }
         return session;
     }
@@ -136,6 +171,14 @@ std::filesystem::path AiEngine::resolveModelsDir(const std::filesystem::path& ov
     }
 
     return exeModels;
+}
+
+bool AiEngine::isDirectMlSupported() noexcept {
+#ifdef PIXELFORGE_HAS_DIRECTML
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool AiEngine::isFaceModelAvailable(const std::filesystem::path& overrideDir) {
@@ -210,7 +253,7 @@ Result<std::vector<RedactionBox>> AiEngine::detectFaces(const cv::Mat& img,
 
     std::vector<Ort::Value> outputs;
     try {
-        auto session = faceCache().getOrLoad(modelPath);
+        auto session = faceCache().getOrLoad(modelPath, false);
         outputs = session->Run(
             Ort::RunOptions{nullptr},
             kInputNames.data(), &inputTensor, 1,
@@ -291,7 +334,8 @@ Result<std::vector<RedactionBox>> AiEngine::detectFaces(const cv::Mat& img,
 
 Result<cv::Mat> AiEngine::removeBackground(const cv::Mat& img,
                                            int featherRadius,
-                                           const std::filesystem::path& modelsDir) {
+                                           const std::filesystem::path& modelsDir,
+                                           bool useGpu) {
     if (img.empty()) {
         return Result<cv::Mat>::fail(ErrorCode::InvalidImage, "Input image is empty.");
     }
@@ -332,15 +376,29 @@ Result<cv::Mat> AiEngine::removeBackground(const cv::Mat& img,
 
     std::vector<Ort::Value> outputs;
     try {
-        auto session = rmbgCache().getOrLoad(modelPath);
+        auto session = rmbgCache().getOrLoad(modelPath, useGpu);
         outputs = session->Run(
             Ort::RunOptions{nullptr},
             kInputNames.data(), &inputTensor, 1,
             kOutputNames.data(), 1);
     } catch (const Ort::Exception& ex) {
-        return Result<cv::Mat>::fail(
-            ErrorCode::EncodeFailed,
-            std::string("ONNX RMBG-1.4 error: ") + ex.what());
+        if (useGpu) {
+            try {
+                auto cpuSession = rmbgCache().getOrLoad(modelPath, false);
+                outputs = cpuSession->Run(
+                    Ort::RunOptions{nullptr},
+                    kInputNames.data(), &inputTensor, 1,
+                    kOutputNames.data(), 1);
+            } catch (const Ort::Exception& cpuEx) {
+                return Result<cv::Mat>::fail(
+                    ErrorCode::EncodeFailed,
+                    std::string("ONNX RMBG-1.4 error: ") + cpuEx.what());
+            }
+        } else {
+            return Result<cv::Mat>::fail(
+                ErrorCode::EncodeFailed,
+                std::string("ONNX RMBG-1.4 error: ") + ex.what());
+        }
     }
 
     const float* maskPtr = outputs[0].GetTensorData<float>();
@@ -380,7 +438,8 @@ Result<cv::Mat> AiEngine::upscaleImage(const cv::Mat& img,
                                        int scaleFactor,
                                        const std::filesystem::path& modelsDir,
                                        const std::atomic<bool>* cancelFlag,
-                                       const AiProgressCallback& onProgress) {
+                                       const AiProgressCallback& onProgress,
+                                       bool useGpu) {
     if (img.empty()) {
         return Result<cv::Mat>::fail(ErrorCode::InvalidImage, "Input image is empty.");
     }
@@ -425,7 +484,7 @@ Result<cv::Mat> AiEngine::upscaleImage(const cv::Mat& img,
 
     std::shared_ptr<Ort::Session> session;
     try {
-        session = upscaleCache().getOrLoad(modelPath);
+        session = upscaleCache().getOrLoad(modelPath, useGpu);
     } catch (const Ort::Exception& ex) {
         return Result<cv::Mat>::fail(
             ErrorCode::EncodeFailed,
@@ -494,9 +553,24 @@ Result<cv::Mat> AiEngine::upscaleImage(const cv::Mat& img,
                 kInputNames.data(), &inputTensor, 1,
                 kOutputNames.data(), 1);
         } catch (const Ort::Exception& ex) {
-            return Result<cv::Mat>::fail(
-                ErrorCode::EncodeFailed,
-                std::string("ONNX Real-ESRGAN inference failed: ") + ex.what());
+            if (useGpu) {
+                try {
+                    session = upscaleCache().getOrLoad(modelPath, false);
+                    useGpu = false;
+                    outputs = session->Run(
+                        Ort::RunOptions{nullptr},
+                        kInputNames.data(), &inputTensor, 1,
+                        kOutputNames.data(), 1);
+                } catch (const Ort::Exception& cpuEx) {
+                    return Result<cv::Mat>::fail(
+                        ErrorCode::EncodeFailed,
+                        std::string("ONNX Real-ESRGAN inference failed: ") + cpuEx.what());
+                }
+            } else {
+                return Result<cv::Mat>::fail(
+                    ErrorCode::EncodeFailed,
+                    std::string("ONNX Real-ESRGAN inference failed: ") + ex.what());
+            }
         }
 
         const int upW = tileW * kModelScale;

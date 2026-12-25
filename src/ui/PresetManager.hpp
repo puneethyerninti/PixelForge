@@ -4,6 +4,7 @@
 
 #include <QSettings>
 #include <QString>
+#include <QStringList>
 #include <vector>
 
 namespace pixelforge::ui {
@@ -11,6 +12,11 @@ namespace pixelforge::ui {
 struct ProcessingPreset {
     QString name;
     bool builtIn = false;
+    core::ProcessingOptions options;
+};
+
+struct ProjectState {
+    QStringList queueFiles;
     core::ProcessingOptions options;
 };
 
@@ -22,6 +28,9 @@ public:
 
     static void saveLastOptions(const core::ProcessingOptions& options);
     [[nodiscard]] static core::ProcessingOptions loadLastOptions();
+
+    static bool saveProjectFile(const QString& path, const ProjectState& state, QString* errOut = nullptr);
+    [[nodiscard]] static bool loadProjectFile(const QString& path, ProjectState& outState, QString* errOut = nullptr);
 
 private:
     static void writeOptionsToSettings(QSettings& settings, const core::ProcessingOptions& opts);

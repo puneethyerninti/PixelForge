@@ -4,13 +4,19 @@
 #include "core/BatchProcessor.hpp"
 #include "core/DuplicateDetector.hpp"
 #include "ui/ComparisonPreviewWidget.hpp"
+#include "ui/HistogramWidget.hpp"
+#include "ui/Theme.hpp"
+#include "ui/ToneCurveWidget.hpp"
 
 #include <QAbstractSpinBox>
 #include <QAction>
 #include <QActionGroup>
+#include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -25,6 +31,7 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QGroupBox>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
@@ -36,6 +43,9 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QPageLayout>
+#include <QPageSize>
+#include <QPainter>
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
@@ -46,6 +56,7 @@
 #include <QSlider>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -55,6 +66,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrentRun>
+#include <QtPrintSupport/QPrinter>
 
 #include <algorithm>
 #include <array>
@@ -143,14 +155,24 @@ MainWindow::MainWindow(QWidget* parent)
     if (settings.contains("MainWindow/geometry")) {
         restoreGeometry(settings.value("MainWindow/geometry").toByteArray());
     }
+    darkThemeEnabled_ = settings.value("MainWindow/darkTheme", true).toBool();
+    if (auto* qapp = qobject_cast<QApplication*>(QCoreApplication::instance())) {
+        if (darkThemeEnabled_) applyModernDarkTheme(*qapp);
+        else applyCleanLightTheme(*qapp);
+    }
+    if (themeToggleAction_) {
+        themeToggleAction_->setText(darkThemeEnabled_ ? tr("Light Theme") : tr("Dark Theme"));
+    }
+
     outputDirEdit_->setText(settings.value("LastOutputDir", QString()).toString());
     applyOptionsToUi(PresetManager::loadLastOptions());
 
     onFormatChanged();
     onResizeModeChanged();
-    lastCommittedSnapshot_ = EditorSnapshot{collectOptions(), redactionBoxes_};
+    lastCommittedSnapshot_ = EditorSnapshot{
+        collectOptions(), redactionBoxes_, eraseStrokes_, perspectiveCorners_};
     updateUndoRedoActions();
-    statusBar()->showMessage(tr("Ready • Add images or drop files • Hold Space to peek original."));
+    statusBar()->showMessage(tr("Ready • Add/drop/paste (Ctrl+V) images • Hold Space to peek original."));
 }
 
 MainWindow::~MainWindow() {
@@ -210,6 +232,18 @@ void MainWindow::setupToolbar() {
     auto* resetAct = toolbar->addAction(tr("Reset All"));
     connect(resetAct, &QAction::triggered, this, &MainWindow::onResetAllOptions);
 
+    auto* saveProjAct = toolbar->addAction(tr("Save .pxf"));
+    saveProjAct->setToolTip(tr("Save non-destructive project (.pxf)"));
+    connect(saveProjAct, &QAction::triggered, this, &MainWindow::onSaveProject);
+
+    auto* loadProjAct = toolbar->addAction(tr("Open .pxf"));
+    loadProjAct->setToolTip(tr("Load project (.pxf)"));
+    connect(loadProjAct, &QAction::triggered, this, &MainWindow::onLoadProject);
+
+    themeToggleAction_ = toolbar->addAction(tr("Light Theme"));
+    themeToggleAction_->setToolTip(tr("Switch between Dark and Clean Light workspace theme"));
+    connect(themeToggleAction_, &QAction::triggered, this, &MainWindow::onToggleTheme);
+
     auto* aboutAct = toolbar->addAction(tr("About"));
     aboutAct->setToolTip(tr("About PixelForge Pro & Keyboard Shortcuts (F1)"));
     connect(aboutAct, &QAction::triggered, this, &MainWindow::onShowAbout);
@@ -236,6 +270,26 @@ void MainWindow::setupShortcuts() {
 
     auto* redoSc = new QShortcut(QKeySequence::Redo, this);
     connect(redoSc, &QShortcut::activated, this, &MainWindow::onRedo);
+
+    auto* pasteSc = new QShortcut(QKeySequence::Paste, this);
+    connect(pasteSc, &QShortcut::activated, this, [this]() {
+        if (!qobject_cast<QLineEdit*>(focusWidget())) onPasteFromClipboard();
+    });
+
+    auto* copySc = new QShortcut(QKeySequence::Copy, this);
+    connect(copySc, &QShortcut::activated, this, [this]() {
+        if (!qobject_cast<QLineEdit*>(focusWidget())) onCopyProcessedToClipboard();
+    });
+
+    auto* eraseSc = new QShortcut(QKeySequence(Qt::Key_E), this);
+    connect(eraseSc, &QShortcut::activated, this, [this]() {
+        if (!qobject_cast<QLineEdit*>(focusWidget()) && eraseToolAction_) eraseToolAction_->toggle();
+    });
+
+    auto* perspSc = new QShortcut(QKeySequence(Qt::Key_P), this);
+    connect(perspSc, &QShortcut::activated, this, [this]() {
+        if (!qobject_cast<QLineEdit*>(focusWidget()) && perspectiveToolAction_) perspectiveToolAction_->toggle();
+    });
 
     auto* cropSc = new QShortcut(QKeySequence(Qt::Key_C), this);
     connect(cropSc, &QShortcut::activated, this, [this]() {
@@ -309,7 +363,29 @@ void MainWindow::setupUi() {
     queueList_->setIconSize(QSize(40, 40));
     connect(queueList_, &QListWidget::currentRowChanged,
             this, &MainWindow::onQueueSelectionChanged);
+    connect(queueList_, &QListWidget::itemChanged,
+            this, &MainWindow::onQueueItemChanged);
     leftLayout->addWidget(queueList_, 1);
+
+    auto* queueCheckRow = new QHBoxLayout();
+    auto* selectAllQueueBtn = new QPushButton(tr("All"));
+    auto* selectNoneQueueBtn = new QPushButton(tr("None"));
+    auto* pasteBtn = new QPushButton(tr("Paste (Ctrl+V)"));
+    connect(selectAllQueueBtn, &QPushButton::clicked, this, [this]() {
+        const QSignalBlocker b(queueList_);
+        for (int i = 0; i < queueList_->count(); ++i) queueList_->item(i)->setCheckState(Qt::Checked);
+        updateCheckedBatchCount();
+    });
+    connect(selectNoneQueueBtn, &QPushButton::clicked, this, [this]() {
+        const QSignalBlocker b(queueList_);
+        for (int i = 0; i < queueList_->count(); ++i) queueList_->item(i)->setCheckState(Qt::Unchecked);
+        updateCheckedBatchCount();
+    });
+    connect(pasteBtn, &QPushButton::clicked, this, &MainWindow::onPasteFromClipboard);
+    queueCheckRow->addWidget(selectAllQueueBtn);
+    queueCheckRow->addWidget(selectNoneQueueBtn);
+    queueCheckRow->addWidget(pasteBtn, 1);
+    leftLayout->addLayout(queueCheckRow);
 
     auto* queueBtnRow = new QHBoxLayout();
     auto* addBtn = new QPushButton(tr("Add..."));
@@ -387,40 +463,64 @@ void MainWindow::setupUi() {
     cropToolAction_ = canvasBar->addAction(tr("Crop"));
     cropToolAction_->setCheckable(true);
     cropToolAction_->setToolTip(tr("Interactive crop mode (C)"));
-    connect(cropToolAction_, &QAction::toggled, this, [this](bool checked) {
+    auto syncCanvasToolButtons = [this](QAction* activeAct) {
+        const std::array<QAction*, 4> acts{cropToolAction_, redactToolAction_, eraseToolAction_, perspectiveToolAction_};
+        for (auto* a : acts) {
+            if (a && a != activeAct && a->isChecked()) {
+                const QSignalBlocker b(a);
+                a->setChecked(false);
+            }
+        }
+        if (cropToolBtn_) { const QSignalBlocker b(cropToolBtn_); cropToolBtn_->setChecked(cropToolAction_ && cropToolAction_->isChecked()); }
+        if (redactDrawBtn_) { const QSignalBlocker b(redactDrawBtn_); redactDrawBtn_->setChecked(redactToolAction_ && redactToolAction_->isChecked()); }
+        if (eraseToolBtn_) { const QSignalBlocker b(eraseToolBtn_); eraseToolBtn_->setChecked(eraseToolAction_ && eraseToolAction_->isChecked()); }
+        if (perspectiveToolBtn_) { const QSignalBlocker b(perspectiveToolBtn_); perspectiveToolBtn_->setChecked(perspectiveToolAction_ && perspectiveToolAction_->isChecked()); }
+    };
+    connect(cropToolAction_, &QAction::toggled, this, [this, syncCanvasToolButtons](bool checked) {
         previewWidget_->setCropMode(checked);
-        if (checked && redactToolAction_ && redactToolAction_->isChecked()) {
-            const QSignalBlocker blocker(redactToolAction_);
-            redactToolAction_->setChecked(false);
-        }
-        if (checked && redactDrawBtn_) {
-            const QSignalBlocker blocker(redactDrawBtn_);
-            redactDrawBtn_->setChecked(false);
-        }
-        if (cropToolBtn_) {
-            const QSignalBlocker blocker(cropToolBtn_);
-            cropToolBtn_->setChecked(checked);
-        }
+        if (checked) syncCanvasToolButtons(cropToolAction_);
+        else syncCanvasToolButtons(nullptr);
     });
 
     redactToolAction_ = canvasBar->addAction(tr("Redact"));
     redactToolAction_->setCheckable(true);
     redactToolAction_->setToolTip(tr("Draw privacy blur/pixelate boxes (R)"));
-    connect(redactToolAction_, &QAction::toggled, this, [this](bool checked) {
+    connect(redactToolAction_, &QAction::toggled, this, [this, syncCanvasToolButtons](bool checked) {
         previewWidget_->setRedactMode(checked);
-        if (checked && cropToolAction_ && cropToolAction_->isChecked()) {
-            const QSignalBlocker blocker(cropToolAction_);
-            cropToolAction_->setChecked(false);
-        }
-        if (checked && cropToolBtn_) {
-            const QSignalBlocker blocker(cropToolBtn_);
-            cropToolBtn_->setChecked(false);
-        }
-        if (redactDrawBtn_) {
-            const QSignalBlocker blocker(redactDrawBtn_);
-            redactDrawBtn_->setChecked(checked);
-        }
+        if (checked) syncCanvasToolButtons(redactToolAction_);
+        else syncCanvasToolButtons(nullptr);
     });
+
+    eraseToolAction_ = canvasBar->addAction(tr("Eraser"));
+    eraseToolAction_->setCheckable(true);
+    eraseToolAction_->setToolTip(tr("Magic Spot Healing & Object Eraser Brush (E)"));
+    connect(eraseToolAction_, &QAction::toggled, this, [this, syncCanvasToolButtons](bool checked) {
+        previewWidget_->setEraseMode(checked);
+        if (checked) syncCanvasToolButtons(eraseToolAction_);
+        else syncCanvasToolButtons(nullptr);
+    });
+
+    perspectiveToolAction_ = canvasBar->addAction(tr("Perspective"));
+    perspectiveToolAction_->setCheckable(true);
+    perspectiveToolAction_->setToolTip(tr("4-Corner Document / Sign Deskew (P)"));
+    connect(perspectiveToolAction_, &QAction::toggled, this, [this, syncCanvasToolButtons](bool checked) {
+        previewWidget_->setPerspectiveMode(checked);
+        if (checked) syncCanvasToolButtons(perspectiveToolAction_);
+        else syncCanvasToolButtons(nullptr);
+    });
+
+    gridOverlayAction_ = canvasBar->addAction(tr("Grid"));
+    gridOverlayAction_->setCheckable(true);
+    gridOverlayAction_->setToolTip(tr("Toggle Rule-of-Thirds alignment grid"));
+    connect(gridOverlayAction_, &QAction::toggled, this, [this](bool checked) {
+        previewWidget_->setGridOverlay(checked);
+    });
+
+    canvasBar->addSeparator();
+
+    auto* copyOutAct = canvasBar->addAction(tr("Copy"));
+    copyOutAct->setToolTip(tr("Copy processed image to clipboard (Ctrl+C)"));
+    connect(copyOutAct, &QAction::triggered, this, &MainWindow::onCopyProcessedToClipboard);
 
     canvasBar->addSeparator();
 
@@ -452,6 +552,10 @@ void MainWindow::setupUi() {
             this, &MainWindow::onPreviewCropEdited);
     connect(previewWidget_, &ComparisonPreviewWidget::redactionBoxesChanged,
             this, &MainWindow::onRedactionBoxesEdited);
+    connect(previewWidget_, &ComparisonPreviewWidget::eraseStrokesChanged,
+            this, &MainWindow::onEraseStrokesEdited);
+    connect(previewWidget_, &ComparisonPreviewWidget::perspectiveCornersChanged,
+            this, &MainWindow::onPerspectiveCornersEdited);
     connect(previewWidget_, &ComparisonPreviewWidget::filesDropped,
             this, &MainWindow::addPathsToQueue);
     centerLayout->addWidget(previewWidget_, 1);
@@ -655,6 +759,13 @@ void MainWindow::setupUi() {
     suffixRow->addWidget(suffixEdit_, 1);
     privacyLayout->addLayout(suffixRow);
 
+    auto* namingRow = new QHBoxLayout();
+    namingTemplateEdit_ = new QLineEdit("{name}{suffix}");
+    namingTemplateEdit_->setToolTip(tr("Tokens: {name}, {suffix}, {w}, {h}, {fmt}, {idx}"));
+    namingRow->addWidget(new QLabel(tr("Naming Pattern:")));
+    namingRow->addWidget(namingTemplateEdit_, 1);
+    privacyLayout->addLayout(namingRow);
+
     auto* safetyNote = new QLabel(tr("Safety: Original images are never overwritten."));
     safetyNote->setObjectName("MutedLabel");
     privacyLayout->addWidget(safetyNote);
@@ -673,9 +784,12 @@ void MainWindow::setupUi() {
     enhanceTabLayout->setContentsMargins(10, 10, 10, 10);
     enhanceTabLayout->setSpacing(10);
 
-    auto* toneGroup = new QGroupBox(tr("Studio Color, Unblur && Filters"), enhanceTab);
+    auto* toneGroup = new QGroupBox(tr("Studio Color, Curves, Unblur && Filters"), enhanceTab);
     auto* toneForm = new QFormLayout(toneGroup);
     toneForm->setSpacing(7);
+
+    histogramWidget_ = new HistogramWidget(enhanceTab);
+    enhanceTabLayout->addWidget(histogramWidget_);
 
     auto* autoRow = new QHBoxLayout();
     autoEnhanceCheck_ = new QCheckBox(tr("1-Click Auto-Enhance (WB + CLAHE)"));
@@ -696,6 +810,10 @@ void MainWindow::setupUi() {
     filterCombo_->addItem(tr("Crisp B&W"), static_cast<int>(core::PhotoFilter::CrispBW));
     filterCombo_->addItem(tr("High-Contrast Noir"), static_cast<int>(core::PhotoFilter::NoirBW));
     filterCombo_->addItem(tr("Soft Pastel"), static_cast<int>(core::PhotoFilter::SoftPastel));
+    filterCombo_->addItem(tr("Cyber Neon"), static_cast<int>(core::PhotoFilter::CyberNeon));
+    filterCombo_->addItem(tr("Portra Warm Film"), static_cast<int>(core::PhotoFilter::PortraWarm));
+    filterCombo_->addItem(tr("Vintage Sepia"), static_cast<int>(core::PhotoFilter::VintageSepia));
+    filterCombo_->addItem(tr("TikTok Crisp Pop"), static_cast<int>(core::PhotoFilter::TikTokPop));
     connect(filterCombo_, &QComboBox::currentIndexChanged, this, &MainWindow::onOptionsChanged);
     toneForm->addRow(tr("Color Filter:"), filterCombo_);
 
@@ -776,20 +894,170 @@ void MainWindow::setupUi() {
     connect(vignetteSpin_, &QSpinBox::valueChanged, this, &MainWindow::onOptionsChanged);
     toneForm->addRow(tr("Vignette:"), vignetteSpin_);
 
-    denoiseSpin_ = new QSpinBox();
-    denoiseSpin_->setRange(0, 100);
-    denoiseSpin_->setSuffix("%");
-    denoiseSpin_->setToolTip(tr("Non-Local Means color denoising (high quality)"));
-    connect(denoiseSpin_, &QSpinBox::valueChanged, this, &MainWindow::onOptionsChanged);
-    toneForm->addRow(tr("Denoise:"), denoiseSpin_);
-
     enhanceTabLayout->addWidget(toneGroup);
 
-    auto* cutoutGroup = new QGroupBox(tr("AI Background Removal && Cutout"), enhanceTab);
+    auto* curveGroup = new QGroupBox(tr("RGB / Luminance Tone Curve && Split Toning"), enhanceTab);
+    auto* curveLayout = new QVBoxLayout(curveGroup);
+    curveLayout->setSpacing(6);
+    toneCurveWidget_ = new ToneCurveWidget(curveGroup);
+    connect(toneCurveWidget_, &ToneCurveWidget::curveChanged, this, &MainWindow::onOptionsChanged);
+    curveLayout->addWidget(toneCurveWidget_);
+
+    auto* splitForm = new QFormLayout();
+    splitShHueSpin_ = new QSpinBox();
+    splitShHueSpin_->setRange(0, 360);
+    splitShHueSpin_->setValue(210);
+    splitShHueSpin_->setSuffix("°");
+    splitShSatSpin_ = new QSpinBox();
+    splitShSatSpin_->setRange(0, 100);
+    splitShSatSpin_->setSuffix("%");
+    auto* splitShRow = new QHBoxLayout();
+    splitShRow->addWidget(splitShHueSpin_, 1);
+    splitShRow->addWidget(splitShSatSpin_, 1);
+    splitForm->addRow(tr("Shadows Tint:"), splitShRow);
+
+    splitHiHueSpin_ = new QSpinBox();
+    splitHiHueSpin_->setRange(0, 360);
+    splitHiHueSpin_->setValue(38);
+    splitHiHueSpin_->setSuffix("°");
+    splitHiSatSpin_ = new QSpinBox();
+    splitHiSatSpin_->setRange(0, 100);
+    splitHiSatSpin_->setSuffix("%");
+    auto* splitHiRow = new QHBoxLayout();
+    splitHiRow->addWidget(splitHiHueSpin_, 1);
+    splitHiRow->addWidget(splitHiSatSpin_, 1);
+    splitForm->addRow(tr("Highlights Tint:"), splitHiRow);
+
+    splitBalanceSpin_ = new QSpinBox();
+    splitBalanceSpin_->setRange(-100, 100);
+    splitForm->addRow(tr("Split Balance:"), splitBalanceSpin_);
+
+    for (auto* sp : {splitShHueSpin_, splitShSatSpin_, splitHiHueSpin_, splitHiSatSpin_, splitBalanceSpin_}) {
+        connect(sp, &QSpinBox::valueChanged, this, &MainWindow::onOptionsChanged);
+    }
+    curveLayout->addLayout(splitForm);
+    enhanceTabLayout->addWidget(curveGroup);
+
+    enhanceTabLayout->addStretch();
+    enhanceScroll->setWidget(enhanceTab);
+    inspectorTabs_->addTab(enhanceScroll, tr("Adjust"));
+
+    // TAB 3: COLOR & FX (PHOTOSHOP HSL MIXER + CAPCUT EFFECTS)
+    auto* colorFxScroll = new QScrollArea();
+    colorFxScroll->setWidgetResizable(true);
+    colorFxScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto* colorFxTab = new QWidget();
+    auto* colorFxLayout = new QVBoxLayout(colorFxTab);
+    colorFxLayout->setContentsMargins(10, 10, 10, 10);
+    colorFxLayout->setSpacing(10);
+
+    auto* hslGroup = new QGroupBox(tr("Photoshop 7-Channel HSL Color Mixer"), colorFxTab);
+    auto* hslForm = new QFormLayout(hslGroup);
+    hslForm->setSpacing(7);
+
+    hslBandCombo_ = new QComboBox();
+    hslBandCombo_->addItem(tr("Reds (0°)"), 0);
+    hslBandCombo_->addItem(tr("Oranges / Skin (30°)"), 1);
+    hslBandCombo_->addItem(tr("Yellows (60°)"), 2);
+    hslBandCombo_->addItem(tr("Greens (120°)"), 3);
+    hslBandCombo_->addItem(tr("Cyans (180°)"), 4);
+    hslBandCombo_->addItem(tr("Blues / Sky (240°)"), 5);
+    hslBandCombo_->addItem(tr("Purples / Magentas (290°)"), 6);
+    connect(hslBandCombo_, &QComboBox::currentIndexChanged, this, &MainWindow::syncHslChannelControls);
+    hslForm->addRow(tr("Color Band:"), hslBandCombo_);
+
+    hslHueSpin_ = new QSpinBox();
+    hslHueSpin_->setRange(-30, 30);
+    hslHueSpin_->setSuffix("°");
+    hslSatSpin_ = new QSpinBox();
+    hslSatSpin_->setRange(-100, 100);
+    hslSatSpin_->setSuffix("%");
+    hslLumSpin_ = new QSpinBox();
+    hslLumSpin_->setRange(-100, 100);
+    hslLumSpin_->setSuffix("%");
+
+    auto updateHslFromUi = [this]() {
+        const int idx = std::clamp(hslBandCombo_->currentData().toInt(), 0, 6);
+        hslChannels_[static_cast<std::size_t>(idx)] = core::HslChannelShift{
+            hslHueSpin_->value(), hslSatSpin_->value(), hslLumSpin_->value()};
+        onOptionsChanged();
+    };
+    connect(hslHueSpin_, &QSpinBox::valueChanged, this, updateHslFromUi);
+    connect(hslSatSpin_, &QSpinBox::valueChanged, this, updateHslFromUi);
+    connect(hslLumSpin_, &QSpinBox::valueChanged, this, updateHslFromUi);
+
+    hslForm->addRow(tr("Hue Shift:"), hslHueSpin_);
+    hslForm->addRow(tr("Saturation:"), hslSatSpin_);
+    hslForm->addRow(tr("Luminance:"), hslLumSpin_);
+
+    auto* resetHslBtn = new QPushButton(tr("Reset All HSL Bands"));
+    connect(resetHslBtn, &QPushButton::clicked, this, [this]() {
+        hslChannels_.fill(core::HslChannelShift{});
+        syncHslChannelControls();
+        onOptionsChanged();
+    });
+    hslForm->addRow(resetHslBtn);
+    colorFxLayout->addWidget(hslGroup);
+
+    auto* fxGroup = new QGroupBox(tr("CapCut && Portrait Creative Effects"), colorFxTab);
+    auto* fxForm = new QFormLayout(fxGroup);
+    fxForm->setSpacing(7);
+
+    skinSmoothSpin_ = new QSpinBox();
+    skinSmoothSpin_->setRange(0, 100);
+    skinSmoothSpin_->setSuffix("%");
+    fxForm->addRow(tr("Beauty / Skin Smooth:"), skinSmoothSpin_);
+
+    halationSpin_ = new QSpinBox();
+    halationSpin_->setRange(0, 100);
+    halationSpin_->setSuffix("%");
+    fxForm->addRow(tr("Dreamy Halation Glow:"), halationSpin_);
+
+    filmGrainSpin_ = new QSpinBox();
+    filmGrainSpin_->setRange(0, 100);
+    filmGrainSpin_->setSuffix("%");
+    fxForm->addRow(tr("Analog Film Grain:"), filmGrainSpin_);
+
+    chromaticSpin_ = new QSpinBox();
+    chromaticSpin_->setRange(0, 100);
+    chromaticSpin_->setSuffix("%");
+    fxForm->addRow(tr("Chromatic RGB Split:"), chromaticSpin_);
+
+    comicStylizeSpin_ = new QSpinBox();
+    comicStylizeSpin_->setRange(0, 100);
+    comicStylizeSpin_->setSuffix("%");
+    fxForm->addRow(tr("Comic / Anime Ink:"), comicStylizeSpin_);
+
+    for (auto* sp : {skinSmoothSpin_, halationSpin_, filmGrainSpin_, chromaticSpin_, comicStylizeSpin_}) {
+        connect(sp, &QSpinBox::valueChanged, this, &MainWindow::onOptionsChanged);
+    }
+    colorFxLayout->addWidget(fxGroup);
+    colorFxLayout->addStretch();
+    colorFxScroll->setWidget(colorFxTab);
+    inspectorTabs_->addTab(colorFxScroll, tr("Color & FX"));
+
+    // TAB 4: AI STUDIO, BACKGROUND REPLACEMENT, MAGIC ERASER & PRIVACY REDACT
+    auto* aiScroll = new QScrollArea();
+    aiScroll->setWidgetResizable(true);
+    aiScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto* aiTab = new QWidget();
+    auto* aiTabLayout = new QVBoxLayout(aiTab);
+    aiTabLayout->setContentsMargins(10, 10, 10, 10);
+    aiTabLayout->setSpacing(10);
+
+    auto* gpuRow = new QHBoxLayout();
+    useGpuAiCheck_ = new QCheckBox(tr("DirectML GPU AI Acceleration (Windows GPU / Auto CPU fallback)"));
+    useGpuAiCheck_->setChecked(core::AiEngine::isDirectMlSupported());
+    useGpuAiCheck_->setEnabled(core::AiEngine::isDirectMlSupported());
+    connect(useGpuAiCheck_, &QCheckBox::toggled, this, &MainWindow::onOptionsChanged);
+    gpuRow->addWidget(useGpuAiCheck_);
+    aiTabLayout->addLayout(gpuRow);
+
+    auto* cutoutGroup = new QGroupBox(tr("AI Background Studio (RMBG-1.4 / Bokeh / Splash)"), aiTab);
     auto* cutoutForm = new QFormLayout(cutoutGroup);
     cutoutForm->setSpacing(7);
 
-    cutoutEnabledCheck_ = new QCheckBox(tr("Remove Background (Transparent PNG/WebP)"));
+    cutoutEnabledCheck_ = new QCheckBox(tr("Enable AI Background Studio"));
     connect(cutoutEnabledCheck_, &QCheckBox::toggled, this, &MainWindow::onOptionsChanged);
     cutoutForm->addRow(cutoutEnabledCheck_);
 
@@ -803,6 +1071,49 @@ void MainWindow::setupUi() {
         onOptionsChanged();
     });
     cutoutForm->addRow(tr("Engine:"), cutoutEngineCombo_);
+
+    cutoutBgModeCombo_ = new QComboBox();
+    cutoutBgModeCombo_->addItem(tr("Transparent PNG / WebP"), static_cast<int>(core::CutoutBackgroundMode::Transparent));
+    cutoutBgModeCombo_->addItem(tr("DSLR Portrait Bokeh Blur"), static_cast<int>(core::CutoutBackgroundMode::PortraitBokeh));
+    cutoutBgModeCombo_->addItem(tr("Solid Studio Color"), static_cast<int>(core::CutoutBackgroundMode::SolidBackdrop));
+    cutoutBgModeCombo_->addItem(tr("Studio Gradient Backdrop"), static_cast<int>(core::CutoutBackgroundMode::GradientBackdrop));
+    cutoutBgModeCombo_->addItem(tr("Custom Photo Background..."), static_cast<int>(core::CutoutBackgroundMode::CustomImage));
+    cutoutBgModeCombo_->addItem(tr("CapCut Color Splash (B&W BG)"), static_cast<int>(core::CutoutBackgroundMode::ColorSplash));
+    connect(cutoutBgModeCombo_, &QComboBox::currentIndexChanged, this, &MainWindow::onOptionsChanged);
+    cutoutForm->addRow(tr("BG Mode:"), cutoutBgModeCombo_);
+
+    cutoutBlurSpin_ = new QSpinBox();
+    cutoutBlurSpin_->setRange(5, 60);
+    cutoutBlurSpin_->setValue(24);
+    cutoutBlurSpin_->setSuffix(" px");
+    connect(cutoutBlurSpin_, &QSpinBox::valueChanged, this, &MainWindow::onOptionsChanged);
+    cutoutForm->addRow(tr("Bokeh Blur:"), cutoutBlurSpin_);
+
+    cutoutRelightSpin_ = new QSpinBox();
+    cutoutRelightSpin_->setRange(-50, 50);
+    connect(cutoutRelightSpin_, &QSpinBox::valueChanged, this, &MainWindow::onOptionsChanged);
+    cutoutForm->addRow(tr("Subject Boost:"), cutoutRelightSpin_);
+
+    auto* cutoutColorRow = new QHBoxLayout();
+    cutoutColor1Btn_ = new QPushButton();
+    cutoutColor2Btn_ = new QPushButton();
+    updateColorSwatchButton(cutoutColor1Btn_, cutoutColor1_);
+    updateColorSwatchButton(cutoutColor2Btn_, cutoutColor2_);
+    connect(cutoutColor1Btn_, &QPushButton::clicked, this, &MainWindow::onPickCutoutColor1);
+    connect(cutoutColor2Btn_, &QPushButton::clicked, this, &MainWindow::onPickCutoutColor2);
+    cutoutColorRow->addWidget(cutoutColor1Btn_, 1);
+    cutoutColorRow->addWidget(cutoutColor2Btn_, 1);
+    cutoutForm->addRow(tr("Backdrop Colors:"), cutoutColorRow);
+
+    auto* bgImgRow = new QHBoxLayout();
+    cutoutBgImageEdit_ = new QLineEdit();
+    cutoutBgImageEdit_->setPlaceholderText(tr("Choose background image..."));
+    connect(cutoutBgImageEdit_, &QLineEdit::textChanged, this, &MainWindow::onOptionsChanged);
+    auto* bgBrowseBtn = new QPushButton(tr("Browse..."));
+    connect(bgBrowseBtn, &QPushButton::clicked, this, &MainWindow::onBrowseCutoutBgImage);
+    bgImgRow->addWidget(cutoutBgImageEdit_, 1);
+    bgImgRow->addWidget(bgBrowseBtn);
+    cutoutForm->addRow(tr("Custom BG:"), bgImgRow);
 
     cutoutInsetSpin_ = new QSpinBox();
     cutoutInsetSpin_->setRange(2, 30);
@@ -826,9 +1137,9 @@ void MainWindow::setupUi() {
     connect(cutoutItersSpin_, &QSpinBox::valueChanged, this, &MainWindow::onOptionsChanged);
     cutoutForm->addRow(tr("Iterations:"), cutoutItersSpin_);
 
-    enhanceTabLayout->addWidget(cutoutGroup);
+    aiTabLayout->addWidget(cutoutGroup);
 
-    auto* upscaleGroup = new QGroupBox(tr("AI Super-Resolution (Real-ESRGAN)"), enhanceTab);
+    auto* upscaleGroup = new QGroupBox(tr("AI Super-Resolution (Real-ESRGAN)"), aiTab);
     auto* upscaleForm = new QFormLayout(upscaleGroup);
     upscaleForm->setSpacing(7);
 
@@ -842,9 +1153,43 @@ void MainWindow::setupUi() {
     connect(aiUpscaleFactorCombo_, &QComboBox::currentIndexChanged, this, &MainWindow::onOptionsChanged);
     upscaleForm->addRow(tr("Scale:"), aiUpscaleFactorCombo_);
 
-    enhanceTabLayout->addWidget(upscaleGroup);
+    aiTabLayout->addWidget(upscaleGroup);
 
-    auto* redactGroup = new QGroupBox(tr("AI Face && Privacy Redaction"), enhanceTab);
+    auto* eraseGroup = new QGroupBox(tr("Magic Spot Healing && Object Eraser"), aiTab);
+    auto* eraseLayout = new QVBoxLayout(eraseGroup);
+    eraseLayout->setSpacing(7);
+    auto* eraseTopRow = new QHBoxLayout();
+    eraseEnabledCheck_ = new QCheckBox(tr("Enable Eraser"));
+    connect(eraseEnabledCheck_, &QCheckBox::toggled, this, &MainWindow::onOptionsChanged);
+    eraseToolBtn_ = new QPushButton(tr("Paint Brush (E)"));
+    eraseToolBtn_->setCheckable(true);
+    connect(eraseToolBtn_, &QPushButton::toggled, this, [this](bool checked) {
+        if (eraseToolAction_) eraseToolAction_->setChecked(checked);
+    });
+    auto* clearEraseBtn = new QPushButton(tr("Clear"));
+    connect(clearEraseBtn, &QPushButton::clicked, this, &MainWindow::onClearEraseStrokes);
+    eraseTopRow->addWidget(eraseEnabledCheck_);
+    eraseTopRow->addStretch();
+    eraseTopRow->addWidget(eraseToolBtn_);
+    eraseTopRow->addWidget(clearEraseBtn);
+    eraseLayout->addLayout(eraseTopRow);
+
+    auto* eraseForm = new QFormLayout();
+    eraseBrushSpin_ = new QSpinBox();
+    eraseBrushSpin_->setRange(4, 80);
+    eraseBrushSpin_->setValue(18);
+    eraseBrushSpin_->setSuffix(" px");
+    connect(eraseBrushSpin_, &QSpinBox::valueChanged, this, [this](int val) {
+        previewWidget_->setEraseBrushRadius(val);
+    });
+    eraseForm->addRow(tr("Brush Radius:"), eraseBrushSpin_);
+    eraseCountLabel_ = new QLabel(tr("0 brush stroke(s) painted"));
+    eraseCountLabel_->setObjectName("MutedLabel");
+    eraseForm->addRow(eraseCountLabel_);
+    eraseLayout->addLayout(eraseForm);
+    aiTabLayout->addWidget(eraseGroup);
+
+    auto* redactGroup = new QGroupBox(tr("AI Face && Privacy Redaction"), aiTab);
     auto* redactLayout = new QVBoxLayout(redactGroup);
     redactLayout->setSpacing(7);
 
@@ -894,10 +1239,10 @@ void MainWindow::setupUi() {
     redactForm->addRow(redactCountLabel_);
     redactLayout->addLayout(redactForm);
 
-    enhanceTabLayout->addWidget(redactGroup);
-    enhanceTabLayout->addStretch();
-    enhanceScroll->setWidget(enhanceTab);
-    inspectorTabs_->addTab(enhanceScroll, tr("Enhance"));
+    aiTabLayout->addWidget(redactGroup);
+    aiTabLayout->addStretch();
+    aiScroll->setWidget(aiTab);
+    inspectorTabs_->addTab(aiScroll, tr("AI Studio"));
 
     // TAB 3: TRANSFORM (RESIZE & CROP)
     auto* transformScroll = new QScrollArea();
@@ -1069,6 +1414,27 @@ void MainWindow::setupUi() {
 
     cropLayout->addLayout(cropGrid);
     transformLayout->addWidget(cropGroup);
+
+    auto* perspGroup = new QGroupBox(tr("4-Corner Perspective Deskew (Documents / Signs)"), transformTab);
+    auto* perspLayout = new QVBoxLayout(perspGroup);
+    perspLayout->setSpacing(6);
+    auto* perspRow = new QHBoxLayout();
+    perspectiveEnabledCheck_ = new QCheckBox(tr("Enable Deskew"));
+    connect(perspectiveEnabledCheck_, &QCheckBox::toggled, this, &MainWindow::onOptionsChanged);
+    perspectiveToolBtn_ = new QPushButton(tr("Edit 4 Corners (P)"));
+    perspectiveToolBtn_->setCheckable(true);
+    connect(perspectiveToolBtn_, &QPushButton::toggled, this, [this](bool checked) {
+        if (perspectiveToolAction_) perspectiveToolAction_->setChecked(checked);
+    });
+    auto* resetPerspBtn = new QPushButton(tr("Reset"));
+    connect(resetPerspBtn, &QPushButton::clicked, this, &MainWindow::onResetPerspective);
+    perspRow->addWidget(perspectiveEnabledCheck_);
+    perspRow->addStretch();
+    perspRow->addWidget(perspectiveToolBtn_);
+    perspRow->addWidget(resetPerspBtn);
+    perspLayout->addLayout(perspRow);
+    transformLayout->addWidget(perspGroup);
+
     transformLayout->addStretch();
     transformScroll->setWidget(transformTab);
     inspectorTabs_->addTab(transformScroll, tr("Transform"));
@@ -1123,17 +1489,42 @@ void MainWindow::setupUi() {
 
     studioLayout->addWidget(padGroup);
 
-    auto* wmGroup = new QGroupBox(tr("Batch Watermark"), studioTab);
+    auto* wmGroup = new QGroupBox(tr("Batch Watermark (Text && PNG Logo)"), studioTab);
     auto* wmForm = new QFormLayout(wmGroup);
     wmForm->setSpacing(8);
 
-    watermarkEnabledCheck_ = new QCheckBox(tr("Enable Text Watermark"));
+    watermarkEnabledCheck_ = new QCheckBox(tr("Enable Watermark"));
     connect(watermarkEnabledCheck_, &QCheckBox::toggled, this, &MainWindow::onOptionsChanged);
     wmForm->addRow(watermarkEnabledCheck_);
+
+    watermarkModeCombo_ = new QComboBox();
+    watermarkModeCombo_->addItem(tr("Text Only"), static_cast<int>(core::WatermarkMode::Text));
+    watermarkModeCombo_->addItem(tr("PNG Logo Only"), static_cast<int>(core::WatermarkMode::ImageLogo));
+    watermarkModeCombo_->addItem(tr("Text + PNG Logo"), static_cast<int>(core::WatermarkMode::TextAndLogo));
+    connect(watermarkModeCombo_, &QComboBox::currentIndexChanged, this, &MainWindow::onOptionsChanged);
+    wmForm->addRow(tr("Mode:"), watermarkModeCombo_);
 
     watermarkTextEdit_ = new QLineEdit(tr("© PixelForge"));
     connect(watermarkTextEdit_, &QLineEdit::textChanged, this, &MainWindow::onOptionsChanged);
     wmForm->addRow(tr("Text:"), watermarkTextEdit_);
+
+    auto* wmLogoRow = new QHBoxLayout();
+    watermarkLogoEdit_ = new QLineEdit();
+    watermarkLogoEdit_->setPlaceholderText(tr("Optional transparent PNG logo..."));
+    connect(watermarkLogoEdit_, &QLineEdit::textChanged, this, &MainWindow::onOptionsChanged);
+    auto* wmLogoBtn = new QPushButton(tr("Browse..."));
+    connect(wmLogoBtn, &QPushButton::clicked, this, &MainWindow::onBrowseWatermarkLogo);
+    wmLogoRow->addWidget(watermarkLogoEdit_, 1);
+    wmLogoRow->addWidget(wmLogoBtn);
+    wmForm->addRow(tr("Logo File:"), wmLogoRow);
+
+    watermarkLogoScaleSpin_ = new QDoubleSpinBox();
+    watermarkLogoScaleSpin_->setRange(3.0, 40.0);
+    watermarkLogoScaleSpin_->setDecimals(1);
+    watermarkLogoScaleSpin_->setValue(14.0);
+    watermarkLogoScaleSpin_->setSuffix(" %");
+    connect(watermarkLogoScaleSpin_, &QDoubleSpinBox::valueChanged, this, &MainWindow::onOptionsChanged);
+    wmForm->addRow(tr("Logo Scale:"), watermarkLogoScaleSpin_);
 
     watermarkPosCombo_ = new QComboBox();
     watermarkPosCombo_->addItem(tr("Bottom Right"), static_cast<int>(core::WatermarkPosition::BottomRight));
@@ -1187,8 +1578,14 @@ void MainWindow::setupUi() {
     saveAsBtn_->setToolTip(tr("Choose exact destination file (Ctrl+Shift+S)"));
     connect(saveAsBtn_, &QPushButton::clicked, this, &MainWindow::onSaveAsCurrent);
 
+    exportPdfBtn_ = new QPushButton(tr("PDF / Sheet..."));
+    exportPdfBtn_->setToolTip(tr("Export checked images as multi-page PDF or Contact Sheet"));
+    exportPdfBtn_->setEnabled(false);
+    connect(exportPdfBtn_, &QPushButton::clicked, this, &MainWindow::onExportContactSheetPdf);
+
     exportSingleRow->addWidget(saveCurrentBtn_, 1);
     exportSingleRow->addWidget(saveAsBtn_);
+    exportSingleRow->addWidget(exportPdfBtn_);
 
     auto* batchRow = new QHBoxLayout();
     runBatchBtn_ = new QPushButton(tr("Process Batch (0)"));
@@ -1250,12 +1647,14 @@ void MainWindow::onPresetSelected(int index) {
     deletePresetBtn_->setEnabled(!preset.builtIn);
 
     if (!applyingHistory_) {
-        pushUndoState(lastCommittedSnapshot_.options, lastCommittedSnapshot_.redactionBoxes);
+        pushUndoState(lastCommittedSnapshot_.options, lastCommittedSnapshot_.redactionBoxes,
+                      lastCommittedSnapshot_.eraseStrokes, lastCommittedSnapshot_.perspectiveCorners);
     }
     applyingPreset_ = true;
     applyOptionsToUi(preset.options);
     applyingPreset_ = false;
-    lastCommittedSnapshot_ = EditorSnapshot{collectOptions(), redactionBoxes_};
+    lastCommittedSnapshot_ = EditorSnapshot{
+        collectOptions(), redactionBoxes_, eraseStrokes_, perspectiveCorners_};
     schedulePreview();
 }
 
@@ -1345,12 +1744,35 @@ void MainWindow::applyOptionsToUi(const core::ProcessingOptions& opts) {
     const QSignalBlocker b53(flipHCheck_);
     const QSignalBlocker b54(flipVCheck_);
     const QSignalBlocker b55(straightenSpin_);
+    const QSignalBlocker b56(namingTemplateEdit_);
+    const QSignalBlocker b57(toneCurveWidget_);
+    const QSignalBlocker b58(splitShHueSpin_);
+    const QSignalBlocker b59(splitShSatSpin_);
+    const QSignalBlocker b60(splitHiHueSpin_);
+    const QSignalBlocker b61(splitHiSatSpin_);
+    const QSignalBlocker b62(splitBalanceSpin_);
+    const QSignalBlocker b63(skinSmoothSpin_);
+    const QSignalBlocker b64(halationSpin_);
+    const QSignalBlocker b65(filmGrainSpin_);
+    const QSignalBlocker b66(chromaticSpin_);
+    const QSignalBlocker b67(comicStylizeSpin_);
+    const QSignalBlocker b68(useGpuAiCheck_);
+    const QSignalBlocker b69(cutoutBgModeCombo_);
+    const QSignalBlocker b70(cutoutBlurSpin_);
+    const QSignalBlocker b71(cutoutRelightSpin_);
+    const QSignalBlocker b72(cutoutBgImageEdit_);
+    const QSignalBlocker b73(perspectiveEnabledCheck_);
+    const QSignalBlocker b74(eraseEnabledCheck_);
+    const QSignalBlocker b75(watermarkModeCombo_);
+    const QSignalBlocker b76(watermarkLogoEdit_);
+    const QSignalBlocker b77(watermarkLogoScaleSpin_);
 
     const int fltIdx = filterCombo_->findData(static_cast<int>(opts.enhance.filter));
     if (fltIdx >= 0) filterCombo_->setCurrentIndex(fltIdx);
     filterIntensitySpin_->setValue(std::clamp(opts.enhance.filterIntensity, 0, 100));
 
     autoEnhanceCheck_->setChecked(opts.enhance.autoEnhance);
+    toneCurveWidget_->setCurve(opts.enhance.curve);
     exposureSpin_->setValue(std::clamp(opts.enhance.exposureEv, -2.0, 2.0));
     contrastSpin_->setValue(std::clamp(opts.enhance.contrast, -50, 50));
     highlightsSpin_->setValue(std::clamp(opts.enhance.highlights, -100, 100));
@@ -1364,10 +1786,31 @@ void MainWindow::applyOptionsToUi(const core::ProcessingOptions& opts) {
     denoiseSpin_->setValue(std::clamp(opts.enhance.denoise, 0, 100));
     vignetteSpin_->setValue(std::clamp(opts.enhance.vignette, -100, 100));
 
+    splitShHueSpin_->setValue(std::clamp(opts.enhance.splitTone.shadowHue, 0, 360));
+    splitShSatSpin_->setValue(std::clamp(opts.enhance.splitTone.shadowSat, 0, 100));
+    splitHiHueSpin_->setValue(std::clamp(opts.enhance.splitTone.highlightHue, 0, 360));
+    splitHiSatSpin_->setValue(std::clamp(opts.enhance.splitTone.highlightSat, 0, 100));
+    splitBalanceSpin_->setValue(std::clamp(opts.enhance.splitTone.balance, -100, 100));
+
+    hslChannels_ = opts.enhance.hsl.channels;
+    syncHslChannelControls();
+
+    skinSmoothSpin_->setValue(std::clamp(opts.enhance.fx.skinSmooth, 0, 100));
+    halationSpin_->setValue(std::clamp(opts.enhance.fx.halationGlow, 0, 100));
+    filmGrainSpin_->setValue(std::clamp(opts.enhance.fx.filmGrain, 0, 100));
+    chromaticSpin_->setValue(std::clamp(opts.enhance.fx.chromaticAberration, 0, 100));
+    comicStylizeSpin_->setValue(std::clamp(opts.enhance.fx.comicStylize, 0, 100));
+
+    if (core::AiEngine::isDirectMlSupported()) {
+        useGpuAiCheck_->setChecked(opts.useGpuAi);
+    }
+
     rotateQuarterTurns_ = ((opts.resize.rotateQuarterTurns % 4) + 4) % 4;
     flipHCheck_->setChecked(opts.resize.flipHorizontal);
     flipVCheck_->setChecked(opts.resize.flipVertical);
     straightenSpin_->setValue(std::clamp(opts.resize.straightenDegrees, -15.0, 15.0));
+    perspectiveEnabledCheck_->setChecked(opts.perspective.enabled);
+    eraseEnabledCheck_->setChecked(opts.erase.enabled);
 
     {
         const QSignalBlocker bcx(cropXSpin_);
@@ -1388,6 +1831,15 @@ void MainWindow::applyOptionsToUi(const core::ProcessingOptions& opts) {
     cutoutEnabledCheck_->setChecked(opts.cutout.enabled);
     const int ceIdx = cutoutEngineCombo_->findData(opts.cutout.useNeuralAi);
     if (ceIdx >= 0) cutoutEngineCombo_->setCurrentIndex(ceIdx);
+    const int bgmIdx = cutoutBgModeCombo_->findData(static_cast<int>(opts.cutout.backgroundMode));
+    if (bgmIdx >= 0) cutoutBgModeCombo_->setCurrentIndex(bgmIdx);
+    cutoutBlurSpin_->setValue(std::clamp(opts.cutout.backgroundBlurRadius, 5, 60));
+    cutoutRelightSpin_->setValue(std::clamp(opts.cutout.subjectRelight, -50, 50));
+    cutoutColor1_ = QColor(opts.cutout.bgColor1R, opts.cutout.bgColor1G, opts.cutout.bgColor1B);
+    cutoutColor2_ = QColor(opts.cutout.bgColor2R, opts.cutout.bgColor2G, opts.cutout.bgColor2B);
+    updateColorSwatchButton(cutoutColor1Btn_, cutoutColor1_);
+    updateColorSwatchButton(cutoutColor2Btn_, cutoutColor2_);
+    cutoutBgImageEdit_->setText(QString::fromStdString(opts.cutout.backgroundImagePath));
     cutoutInsetSpin_->setEnabled(!opts.cutout.useNeuralAi);
     cutoutItersSpin_->setEnabled(!opts.cutout.useNeuralAi);
     cutoutInsetSpin_->setValue(std::clamp(opts.cutout.insetPercent, 2, 30));
@@ -1423,6 +1875,9 @@ void MainWindow::applyOptionsToUi(const core::ProcessingOptions& opts) {
     if (!opts.outputSuffix.empty()) {
         suffixEdit_->setText(QString::fromStdString(opts.outputSuffix));
     }
+    if (!opts.namingTemplate.empty()) {
+        namingTemplateEdit_->setText(QString::fromStdString(opts.namingTemplate));
+    }
 
     const int rmIdx = resizeModeCombo_->findData(static_cast<int>(opts.resize.mode));
     if (rmIdx >= 0) resizeModeCombo_->setCurrentIndex(rmIdx);
@@ -1449,7 +1904,11 @@ void MainWindow::applyOptionsToUi(const core::ProcessingOptions& opts) {
     padColorBtn_->setEnabled(opts.canvasPad.backgroundMode == core::PadBackgroundMode::SolidColor);
 
     watermarkEnabledCheck_->setChecked(opts.watermark.enabled);
+    const int wmmIdx = watermarkModeCombo_->findData(static_cast<int>(opts.watermark.mode));
+    if (wmmIdx >= 0) watermarkModeCombo_->setCurrentIndex(wmmIdx);
     watermarkTextEdit_->setText(QString::fromStdString(opts.watermark.text));
+    watermarkLogoEdit_->setText(QString::fromStdString(opts.watermark.logoPath));
+    watermarkLogoScaleSpin_->setValue(std::clamp(opts.watermark.logoScalePercent, 3.0, 40.0));
     const int wmPosIdx = watermarkPosCombo_->findData(static_cast<int>(opts.watermark.position));
     if (wmPosIdx >= 0) watermarkPosCombo_->setCurrentIndex(wmPosIdx);
     watermarkOpacitySpin_->setValue(std::clamp(static_cast<int>(std::lround(opts.watermark.opacity * 100.0)), 5, 100));
@@ -1548,6 +2007,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 
     QSettings settings;
     settings.setValue("MainWindow/geometry", saveGeometry());
+    settings.setValue("MainWindow/darkTheme", darkThemeEnabled_);
     settings.setValue("LastOutputDir", outputDirEdit_->text().trimmed());
     PresetManager::saveLastOptions(collectOptions());
     event->accept();
@@ -1589,6 +2049,8 @@ void MainWindow::addPathsToQueue(const QStringList& paths) {
         if (existing.insert(p).second) {
             queuedFiles_.push_back(p);
             auto* item = new QListWidgetItem(fi.fileName(), queueList_);
+            item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+            item->setCheckState(Qt::Checked);
             item->setToolTip(fi.absoluteFilePath());
             newThumbTasks.emplace_back(p, fi.absoluteFilePath());
             ++added;
@@ -1609,8 +2071,7 @@ void MainWindow::addPathsToQueue(const QStringList& paths) {
     }
 
     queueCountLabel_->setText(tr("%1 files").arg(queuedFiles_.size()));
-    runBatchBtn_->setText(tr("Process Batch (%1)").arg(queuedFiles_.size()));
-    runBatchBtn_->setEnabled(!queuedFiles_.empty() && !batchThread_);
+    updateCheckedBatchCount();
     saveCurrentBtn_->setEnabled(!queuedFiles_.empty() && !batchThread_);
     saveAsBtn_->setEnabled(!queuedFiles_.empty() && !batchThread_);
     findDuplicatesBtn_->setEnabled(queuedFiles_.size() >= 2 && !batchThread_);
@@ -1668,14 +2129,15 @@ void MainWindow::onRemoveSelected() {
     delete queueList_->takeItem(row);
 
     queueCountLabel_->setText(tr("%1 files").arg(queuedFiles_.size()));
-    runBatchBtn_->setText(tr("Process Batch (%1)").arg(queuedFiles_.size()));
-    runBatchBtn_->setEnabled(!queuedFiles_.empty());
+    updateCheckedBatchCount();
     findDuplicatesBtn_->setEnabled(queuedFiles_.size() >= 2);
 
     if (queuedFiles_.empty()) {
         currentDecoded_.reset();
         currentIndex_ = -1;
         previewWidget_->clear();
+        histogramWidget_->clear();
+        lastProcessedQImage_ = QImage();
         sourceInfoLabel_->setText(tr("No image selected"));
         privacyRiskLabel_->setVisible(false);
         originalStatsLabel_->setText(tr("Original: —"));
@@ -1695,9 +2157,10 @@ void MainWindow::onClearQueue() {
     currentDecoded_.reset();
     currentIndex_ = -1;
     previewWidget_->clear();
+    histogramWidget_->clear();
+    lastProcessedQImage_ = QImage();
     queueCountLabel_->setText(tr("0 files"));
-    runBatchBtn_->setText(tr("Process Batch (0)"));
-    runBatchBtn_->setEnabled(false);
+    updateCheckedBatchCount();
     saveCurrentBtn_->setEnabled(false);
     saveAsBtn_->setEnabled(false);
     findDuplicatesBtn_->setEnabled(false);
@@ -1786,6 +2249,20 @@ void MainWindow::loadSelectedImage(int row) {
     previewWidget_->setRedactionBoxes({});
     redactCountLabel_->setText(tr("0 redaction box(es) drawn"));
 
+    eraseStrokes_.clear();
+    previewWidget_->setEraseStrokes({});
+    eraseCountLabel_->setText(tr("0 brush stroke(s) painted"));
+
+    perspectiveCorners_ = {
+        core::NormPoint2D{0.0f, 0.0f}, core::NormPoint2D{1.0f, 0.0f},
+        core::NormPoint2D{1.0f, 1.0f}, core::NormPoint2D{0.0f, 1.0f}
+    };
+    previewWidget_->setPerspectiveCorners(perspectiveCorners_);
+    {
+        const QSignalBlocker bp(perspectiveEnabledCheck_);
+        perspectiveEnabledCheck_->setChecked(false);
+    }
+
     const QImage beforeQImg = matToQImage(decodedPtr->pixels);
     previewWidget_->setBeforeImage(beforeQImg);
 
@@ -1831,7 +2308,9 @@ core::ProcessingOptions MainWindow::collectOptions() const {
     opts.jpegProgressive = jpegProgressiveCheck_->isChecked();
     opts.stripExif = stripExifCheck_->isChecked();
     opts.allowOverwrite = false;
+    opts.useGpuAi = useGpuAiCheck_->isChecked();
     opts.outputSuffix = suffixEdit_->text().trimmed().toStdString();
+    opts.namingTemplate = namingTemplateEdit_->text().trimmed().toStdString();
 
     opts.targetSize.enabled = targetSizeCheck_->isChecked();
     opts.targetSize.maxKilobytes = targetSizeKbSpin_->value();
@@ -1849,6 +2328,12 @@ core::ProcessingOptions MainWindow::collectOptions() const {
     opts.resize.flipVertical = flipVCheck_->isChecked();
     opts.resize.straightenDegrees = straightenSpin_->value();
 
+    opts.perspective.enabled = perspectiveEnabledCheck_->isChecked();
+    opts.perspective.corners = perspectiveCorners_;
+
+    opts.erase.enabled = eraseEnabledCheck_->isChecked() && !eraseStrokes_.isEmpty();
+    opts.erase.strokes.assign(eraseStrokes_.begin(), eraseStrokes_.end());
+
     opts.crop.enabled = cropEnabledCheck_->isChecked();
     opts.crop.x = cropXSpin_->value();
     opts.crop.y = cropYSpin_->value();
@@ -1858,6 +2343,7 @@ core::ProcessingOptions MainWindow::collectOptions() const {
     opts.enhance.filter = static_cast<core::PhotoFilter>(filterCombo_->currentData().toInt());
     opts.enhance.filterIntensity = filterIntensitySpin_->value();
     opts.enhance.autoEnhance = autoEnhanceCheck_->isChecked();
+    opts.enhance.curve = toneCurveWidget_->curve();
     opts.enhance.exposureEv = exposureSpin_->value();
     opts.enhance.contrast = contrastSpin_->value();
     opts.enhance.highlights = highlightsSpin_->value();
@@ -1870,9 +2356,31 @@ core::ProcessingOptions MainWindow::collectOptions() const {
     opts.enhance.sharpen = sharpenSpin_->value();
     opts.enhance.denoise = denoiseSpin_->value();
     opts.enhance.vignette = vignetteSpin_->value();
+    opts.enhance.hsl.channels = hslChannels_;
+    opts.enhance.splitTone.shadowHue = splitShHueSpin_->value();
+    opts.enhance.splitTone.shadowSat = splitShSatSpin_->value();
+    opts.enhance.splitTone.highlightHue = splitHiHueSpin_->value();
+    opts.enhance.splitTone.highlightSat = splitHiSatSpin_->value();
+    opts.enhance.splitTone.balance = splitBalanceSpin_->value();
+    opts.enhance.fx.skinSmooth = skinSmoothSpin_->value();
+    opts.enhance.fx.halationGlow = halationSpin_->value();
+    opts.enhance.fx.filmGrain = filmGrainSpin_->value();
+    opts.enhance.fx.chromaticAberration = chromaticSpin_->value();
+    opts.enhance.fx.comicStylize = comicStylizeSpin_->value();
 
     opts.cutout.enabled = cutoutEnabledCheck_->isChecked();
     opts.cutout.useNeuralAi = cutoutEngineCombo_->currentData().toBool();
+    opts.cutout.backgroundMode =
+        static_cast<core::CutoutBackgroundMode>(cutoutBgModeCombo_->currentData().toInt());
+    opts.cutout.backgroundBlurRadius = cutoutBlurSpin_->value();
+    opts.cutout.subjectRelight = cutoutRelightSpin_->value();
+    opts.cutout.bgColor1R = static_cast<uint8_t>(cutoutColor1_.red());
+    opts.cutout.bgColor1G = static_cast<uint8_t>(cutoutColor1_.green());
+    opts.cutout.bgColor1B = static_cast<uint8_t>(cutoutColor1_.blue());
+    opts.cutout.bgColor2R = static_cast<uint8_t>(cutoutColor2_.red());
+    opts.cutout.bgColor2G = static_cast<uint8_t>(cutoutColor2_.green());
+    opts.cutout.bgColor2B = static_cast<uint8_t>(cutoutColor2_.blue());
+    opts.cutout.backgroundImagePath = cutoutBgImageEdit_->text().trimmed().toStdString();
     opts.cutout.insetPercent = cutoutInsetSpin_->value();
     opts.cutout.featherRadius = cutoutFeatherSpin_->value();
     opts.cutout.iterations = cutoutItersSpin_->value();
@@ -1901,7 +2409,10 @@ core::ProcessingOptions MainWindow::collectOptions() const {
     opts.canvasPad.bgB = static_cast<uint8_t>(padBgColor_.blue());
 
     opts.watermark.enabled = watermarkEnabledCheck_->isChecked();
+    opts.watermark.mode = static_cast<core::WatermarkMode>(watermarkModeCombo_->currentData().toInt());
     opts.watermark.text = watermarkTextEdit_->text().toStdString();
+    opts.watermark.logoPath = watermarkLogoEdit_->text().trimmed().toStdString();
+    opts.watermark.logoScalePercent = watermarkLogoScaleSpin_->value();
     opts.watermark.position =
         static_cast<core::WatermarkPosition>(watermarkPosCombo_->currentData().toInt());
     opts.watermark.opacity = watermarkOpacitySpin_->value() / 100.0;
@@ -2054,8 +2565,10 @@ void MainWindow::onApplyAspectPreset(double aspectWidth, double aspectHeight) {
 
 void MainWindow::onOptionsChanged() {
     if (!applyingHistory_) {
-        pushUndoState(lastCommittedSnapshot_.options, lastCommittedSnapshot_.redactionBoxes);
-        lastCommittedSnapshot_ = EditorSnapshot{collectOptions(), redactionBoxes_};
+        pushUndoState(lastCommittedSnapshot_.options, lastCommittedSnapshot_.redactionBoxes,
+                      lastCommittedSnapshot_.eraseStrokes, lastCommittedSnapshot_.perspectiveCorners);
+        lastCommittedSnapshot_ = EditorSnapshot{
+            collectOptions(), redactionBoxes_, eraseStrokes_, perspectiveCorners_};
     }
     if (!applyingPreset_ && presetCombo_->currentIndex() != 0) {
         const QSignalBlocker blocker(presetCombo_);
@@ -2066,8 +2579,10 @@ void MainWindow::onOptionsChanged() {
 }
 
 void MainWindow::pushUndoState(const core::ProcessingOptions& prevOptions,
-                               const QVector<QRect>& prevBoxes) {
-    undoStack_.push_back(EditorSnapshot{prevOptions, prevBoxes});
+                               const QVector<QRect>& prevBoxes,
+                               const QVector<core::EraseStroke>& prevErase,
+                               const std::array<core::NormPoint2D, 4>& prevPerspective) {
+    undoStack_.push_back(EditorSnapshot{prevOptions, prevBoxes, prevErase, prevPerspective});
     if (undoStack_.size() > 50) {
         undoStack_.erase(undoStack_.begin());
     }
@@ -2076,7 +2591,9 @@ void MainWindow::pushUndoState(const core::ProcessingOptions& prevOptions,
 }
 
 void MainWindow::restoreSnapshot(const core::ProcessingOptions& opts,
-                                 const QVector<QRect>& boxes) {
+                                 const QVector<QRect>& boxes,
+                                 const QVector<core::EraseStroke>& eraseStrokes,
+                                 const std::array<core::NormPoint2D, 4>& perspectiveCorners) {
     applyingHistory_ = true;
     applyOptionsToUi(opts);
     redactionBoxes_ = boxes;
@@ -2086,8 +2603,25 @@ void MainWindow::restoreSnapshot(const core::ProcessingOptions& opts,
         const QSignalBlocker b(redactEnabledCheck_);
         redactEnabledCheck_->setChecked(opts.redaction.autoRedactFaces || !boxes.isEmpty());
     }
+
+    eraseStrokes_ = eraseStrokes;
+    previewWidget_->setEraseStrokes(eraseStrokes);
+    eraseCountLabel_->setText(tr("%1 brush stroke(s) painted").arg(eraseStrokes.size()));
+    {
+        const QSignalBlocker b(eraseEnabledCheck_);
+        eraseEnabledCheck_->setChecked(opts.erase.enabled && !eraseStrokes.isEmpty());
+    }
+
+    perspectiveCorners_ = perspectiveCorners;
+    previewWidget_->setPerspectiveCorners(perspectiveCorners);
+    {
+        const QSignalBlocker b(perspectiveEnabledCheck_);
+        perspectiveEnabledCheck_->setChecked(opts.perspective.enabled);
+    }
+
     applyingHistory_ = false;
-    lastCommittedSnapshot_ = EditorSnapshot{collectOptions(), redactionBoxes_};
+    lastCommittedSnapshot_ = EditorSnapshot{
+        collectOptions(), redactionBoxes_, eraseStrokes_, perspectiveCorners_};
     updateUndoRedoActions();
     schedulePreview();
 }
@@ -2099,19 +2633,21 @@ void MainWindow::updateUndoRedoActions() {
 
 void MainWindow::onUndo() {
     if (undoStack_.empty()) return;
-    redoStack_.push_back(EditorSnapshot{collectOptions(), redactionBoxes_});
+    redoStack_.push_back(EditorSnapshot{
+        collectOptions(), redactionBoxes_, eraseStrokes_, perspectiveCorners_});
     EditorSnapshot prev = std::move(undoStack_.back());
     undoStack_.pop_back();
-    restoreSnapshot(prev.options, prev.redactionBoxes);
+    restoreSnapshot(prev.options, prev.redactionBoxes, prev.eraseStrokes, prev.perspectiveCorners);
     statusBar()->showMessage(tr("Undid edit"), 2500);
 }
 
 void MainWindow::onRedo() {
     if (redoStack_.empty()) return;
-    undoStack_.push_back(EditorSnapshot{collectOptions(), redactionBoxes_});
+    undoStack_.push_back(EditorSnapshot{
+        collectOptions(), redactionBoxes_, eraseStrokes_, perspectiveCorners_});
     EditorSnapshot next = std::move(redoStack_.back());
     redoStack_.pop_back();
-    restoreSnapshot(next.options, next.redactionBoxes);
+    restoreSnapshot(next.options, next.redactionBoxes, next.eraseStrokes, next.perspectiveCorners);
     statusBar()->showMessage(tr("Redid edit"), 2500);
 }
 
@@ -2241,7 +2777,9 @@ void MainWindow::onPreviewFinished() {
         return;
     }
 
+    lastProcessedQImage_ = res.afterImage;
     previewWidget_->setAfterImage(res.afterImage);
+    histogramWidget_->setHistogram(res.processed.histogram);
     updateStatsComparison(res.processed);
 }
 
@@ -2429,7 +2967,8 @@ void MainWindow::onSaveAsCurrent() {
 }
 
 void MainWindow::onStartBatch() {
-    if (queuedFiles_.empty() || batchThread_) {
+    const auto selectedInputs = checkedQueuedFiles();
+    if (selectedInputs.empty() || batchThread_) {
         return;
     }
 
@@ -2447,7 +2986,7 @@ void MainWindow::onStartBatch() {
     batchProgressBar_->setFormat(QStringLiteral("%p%"));
 
     batchThread_ = new QThread(this);
-    batchWorker_ = new BatchWorker(queuedFiles_, lastBatchOutputDir_, opts);
+    batchWorker_ = new BatchWorker(selectedInputs, lastBatchOutputDir_, opts);
     batchWorker_->moveToThread(batchThread_);
 
     connect(batchThread_, &QThread::started, batchWorker_, &BatchWorker::run);
@@ -2549,7 +3088,9 @@ void MainWindow::onBatchFinished(const core::BatchSummary& summary) {
 }
 
 void MainWindow::updateBatchControlsState(bool running) {
-    runBatchBtn_->setEnabled(!running && !queuedFiles_.empty());
+    const bool hasChecked = !checkedQueuedFiles().empty();
+    runBatchBtn_->setEnabled(!running && hasChecked);
+    exportPdfBtn_->setEnabled(!running && hasChecked);
     saveCurrentBtn_->setEnabled(!running && currentDecoded_ != nullptr);
     saveAsBtn_->setEnabled(!running && currentDecoded_ != nullptr);
     cancelBatchBtn_->setVisible(running);
@@ -2563,6 +3104,8 @@ void MainWindow::onResetAllOptions() {
     applyingPreset_ = false;
     presetCombo_->setCurrentIndex(0);
     onClearRedactions();
+    onClearEraseStrokes();
+    onResetPerspective();
     onResetCrop();
 }
 
@@ -2582,9 +3125,16 @@ void MainWindow::onResetEnhance() {
     const QSignalBlocker b13(dehazeSpin_);
     const QSignalBlocker b14(deblurSpin_);
     const QSignalBlocker b15(vignetteSpin_);
+    const QSignalBlocker b16(toneCurveWidget_);
+    const QSignalBlocker b17(splitShHueSpin_);
+    const QSignalBlocker b18(splitShSatSpin_);
+    const QSignalBlocker b19(splitHiHueSpin_);
+    const QSignalBlocker b20(splitHiSatSpin_);
+    const QSignalBlocker b21(splitBalanceSpin_);
     filterCombo_->setCurrentIndex(0);
     filterIntensitySpin_->setValue(80);
     autoEnhanceCheck_->setChecked(false);
+    toneCurveWidget_->setCurve(core::ToneCurveOptions{});
     exposureSpin_->setValue(0.0);
     contrastSpin_->setValue(0);
     highlightsSpin_->setValue(0);
@@ -2597,6 +3147,11 @@ void MainWindow::onResetEnhance() {
     sharpenSpin_->setValue(0);
     denoiseSpin_->setValue(0);
     vignetteSpin_->setValue(0);
+    splitShHueSpin_->setValue(210);
+    splitShSatSpin_->setValue(0);
+    splitHiHueSpin_->setValue(38);
+    splitHiSatSpin_->setValue(0);
+    splitBalanceSpin_->setValue(0);
     onOptionsChanged();
 }
 
@@ -2850,18 +3405,311 @@ void MainWindow::onShowAbout() {
     QMessageBox::about(
         this,
         tr("About PixelForge Pro"),
-        tr("<h3>PixelForge Pro v1.2.0</h3>"
-           "<p>100% Offline C++20, Qt 6 Widgets, OpenCV &amp; ONNX Runtime AI Image Studio.</p>"
+        tr("<h3>PixelForge Pro v2.0.0</h3>"
+           "<p>100% Offline C++20, Qt 6 Widgets, OpenCV &amp; ONNX Runtime AI Studio (DirectML GPU + CPU).</p>"
            "<p><b>Offline Neural AI Models Ready:</b> %1 / 3 "
-           "(YuNet Face Privacy, RMBG-1.4 Bg Removal, Real-ESRGAN Upscaler)</p>"
+           "(YuNet Face Privacy, RMBG-1.4 Bg Studio, Real-ESRGAN Upscaler)<br>"
+           "<b>DirectML GPU Acceleration:</b> %2</p>"
            "<p><b>Shortcuts:</b><br>"
            "• <b>Ctrl+O / Ctrl+Shift+O</b>: Add Images / Folder<br>"
-           "• <b>Ctrl+S / Ctrl+Shift+S</b>: Export / Save As<br>"
-           "• <b>Ctrl+B</b>: Process Batch<br>"
+           "• <b>Ctrl+V / Ctrl+C</b>: Paste Clipboard Image / Copy Processed Result<br>"
+           "• <b>Ctrl+Z / Ctrl+Y</b>: Undo / Redo (50 steps)<br>"
+           "• <b>Ctrl+S / Ctrl+Shift+S / Ctrl+B</b>: Export / Save As / Process Batch<br>"
            "• <b>Space (Hold)</b>: Peek Original<br>"
-           "• <b>C / R</b>: Toggle Crop Tool / Privacy Redact Tool<br>"
+           "• <b>C / R / E / P</b>: Crop / Privacy Redact / Magic Eraser / Perspective Quad<br>"
            "• <b>0 / 1 / Double-Click</b>: Zoom Fit / 100%</p>"
-           "<p>Copyright © 2026 PixelForge Studio (MIT License)</p>").arg(modelsReady));
+           "<p>Copyright © 2026 PixelForge Studio (MIT License)</p>")
+            .arg(modelsReady)
+            .arg(core::AiEngine::isDirectMlSupported() ? tr("Available (Auto Fallback Safe)") : tr("CPU Only")));
+}
+
+void MainWindow::syncHslChannelControls() {
+    if (!hslBandCombo_) return;
+    const int idx = std::clamp(hslBandCombo_->currentData().toInt(), 0, 6);
+    const QSignalBlocker bh(hslHueSpin_);
+    const QSignalBlocker bs(hslSatSpin_);
+    const QSignalBlocker bl(hslLumSpin_);
+    const auto& ch = hslChannels_[static_cast<std::size_t>(idx)];
+    hslHueSpin_->setValue(ch.hue);
+    hslSatSpin_->setValue(ch.sat);
+    hslLumSpin_->setValue(ch.lum);
+}
+
+void MainWindow::onQueueItemChanged() {
+    updateCheckedBatchCount();
+}
+
+std::vector<std::filesystem::path> MainWindow::checkedQueuedFiles() const {
+    std::vector<std::filesystem::path> out;
+    for (int i = 0; i < queueList_->count() && i < static_cast<int>(queuedFiles_.size()); ++i) {
+        if (queueList_->item(i)->checkState() == Qt::Checked) {
+            out.push_back(queuedFiles_[static_cast<std::size_t>(i)]);
+        }
+    }
+    return out;
+}
+
+void MainWindow::updateCheckedBatchCount() {
+    const std::size_t count = checkedQueuedFiles().size();
+    runBatchBtn_->setText(tr("Process Batch (%1)").arg(count));
+    runBatchBtn_->setEnabled(!batchThread_ && count > 0);
+    exportPdfBtn_->setEnabled(!batchThread_ && count > 0);
+}
+
+void MainWindow::onToggleTheme() {
+    darkThemeEnabled_ = !darkThemeEnabled_;
+    if (auto* qapp = qobject_cast<QApplication*>(QCoreApplication::instance())) {
+        if (darkThemeEnabled_) applyModernDarkTheme(*qapp);
+        else applyCleanLightTheme(*qapp);
+    }
+    if (themeToggleAction_) {
+        themeToggleAction_->setText(darkThemeEnabled_ ? tr("Light Theme") : tr("Dark Theme"));
+    }
+}
+
+void MainWindow::onCopyProcessedToClipboard() {
+    if (lastProcessedQImage_.isNull()) {
+        statusBar()->showMessage(tr("No processed image ready to copy yet."), 3000);
+        return;
+    }
+    QGuiApplication::clipboard()->setImage(lastProcessedQImage_);
+    statusBar()->showMessage(tr("Copied processed image (%1×%2) to clipboard!")
+                                 .arg(lastProcessedQImage_.width())
+                                 .arg(lastProcessedQImage_.height()), 4000);
+}
+
+void MainWindow::onPasteFromClipboard() {
+    const QMimeData* mime = QGuiApplication::clipboard()->mimeData();
+    if (mime && mime->hasUrls()) {
+        QStringList paths;
+        for (const QUrl& u : mime->urls()) {
+            if (u.isLocalFile()) paths.append(u.toLocalFile());
+        }
+        if (!paths.isEmpty()) {
+            addPathsToQueue(paths);
+            return;
+        }
+    }
+
+    const QImage clipImg = QGuiApplication::clipboard()->image();
+    if (clipImg.isNull()) {
+        statusBar()->showMessage(tr("Clipboard does not contain an image or file path."), 3500);
+        return;
+    }
+
+    const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation) + "/PixelForgeClipboard";
+    QDir().mkpath(cacheDir);
+    const QString filePath = QString("%1/clipboard_%2.png")
+                                 .arg(cacheDir)
+                                 .arg(QDateTime::currentMSecsSinceEpoch());
+    if (clipImg.save(filePath, "PNG")) {
+        addPathsToQueue({filePath});
+        if (queueList_->count() > 0) {
+            queueList_->setCurrentRow(queueList_->count() - 1);
+        }
+        statusBar()->showMessage(tr("Pasted clipboard image into PixelForge!"), 3500);
+    }
+}
+
+void MainWindow::onSaveProject() {
+    const QString path = QFileDialog::getSaveFileName(
+        this, tr("Save PixelForge Project"), QString(), tr("PixelForge Project (*.pxf)"));
+    if (path.isEmpty()) return;
+
+    ProjectState state;
+    for (const auto& p : queuedFiles_) state.queueFiles.append(toQString(p));
+    state.options = collectOptions();
+
+    QString err;
+    if (PresetManager::saveProjectFile(path, state, &err)) {
+        statusBar()->showMessage(tr("Saved project: %1").arg(path), 4000);
+    } else {
+        QMessageBox::warning(this, tr("Save Project Failed"), err);
+    }
+}
+
+void MainWindow::onLoadProject() {
+    const QString path = QFileDialog::getOpenFileName(
+        this, tr("Open PixelForge Project"), QString(), tr("PixelForge Project (*.pxf)"));
+    if (path.isEmpty()) return;
+
+    ProjectState state;
+    QString err;
+    if (!PresetManager::loadProjectFile(path, state, &err)) {
+        QMessageBox::warning(this, tr("Load Project Failed"), err);
+        return;
+    }
+
+    onClearQueue();
+    addPathsToQueue(state.queueFiles);
+
+    applyingHistory_ = true;
+    applyOptionsToUi(state.options);
+    eraseStrokes_.assign(state.options.erase.strokes.begin(), state.options.erase.strokes.end());
+    previewWidget_->setEraseStrokes(eraseStrokes_);
+    eraseCountLabel_->setText(tr("%1 brush stroke(s) painted").arg(eraseStrokes_.size()));
+    perspectiveCorners_ = state.options.perspective.corners;
+    previewWidget_->setPerspectiveCorners(perspectiveCorners_);
+    applyingHistory_ = false;
+    lastCommittedSnapshot_ = EditorSnapshot{
+        collectOptions(), redactionBoxes_, eraseStrokes_, perspectiveCorners_};
+    schedulePreview();
+    statusBar()->showMessage(tr("Loaded project: %1").arg(path), 4000);
+}
+
+void MainWindow::onExportContactSheetPdf() {
+    const auto inputs = checkedQueuedFiles();
+    if (inputs.empty()) return;
+
+    const QString pdfPath = QFileDialog::getSaveFileName(
+        this, tr("Export Multi-Page PDF / Contact Sheet"),
+        tr("pixelforge_contact_sheet.pdf"), tr("PDF Documents (*.pdf)"));
+    if (pdfPath.isEmpty()) return;
+
+    const auto answer = QMessageBox::question(
+        this, tr("PDF Layout"),
+        tr("Export as 2×2 Contact Sheet grid per page?\n(Choose No for 1 full processed image per page)"),
+        QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
+    if (answer == QMessageBox::Cancel) return;
+
+    const bool contactSheet = (answer == QMessageBox::Yes);
+    const core::ProcessingOptions opts = collectOptions();
+
+    QPrinter printer(QPrinter::HighResolution);
+    printer.setOutputFormat(QPrinter::PdfFormat);
+    printer.setOutputFileName(pdfPath);
+    printer.setPageSize(QPageSize(QPageSize::A4));
+
+    QPainter painter(&printer);
+    if (!painter.isActive()) {
+        QMessageBox::warning(this, tr("PDF Export Failed"), tr("Could not open PDF printer output."));
+        return;
+    }
+
+    const QRect pageRect = printer.pageLayout().paintRectPixels(printer.resolution());
+    const int margin = pageRect.width() / 24;
+    int renderedCount = 0;
+
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        auto processed = core::ImageProcessor::processFileToMemory(inputs[i], opts);
+        if (!processed) continue;
+        QImage img;
+        img.loadFromData(processed.value().encodedBytes.data(),
+                         static_cast<int>(processed.value().encodedBytes.size()));
+        if (img.isNull()) continue;
+
+        if (contactSheet) {
+            const int slot = renderedCount % 4;
+            if (renderedCount > 0 && slot == 0) {
+                printer.newPage();
+            }
+            const int col = slot % 2;
+            const int row = slot / 2;
+            const int cellW = (pageRect.width() - margin * 3) / 2;
+            const int cellH = (pageRect.height() - margin * 3) / 2;
+            const int x = pageRect.left() + margin + col * (cellW + margin);
+            const int y = pageRect.top() + margin + row * (cellH + margin);
+            const QRect imgBox(x, y, cellW, cellH - margin);
+            const QSize scaled = img.size().scaled(imgBox.size(), Qt::KeepAspectRatio);
+            const QRect drawRect(x + (imgBox.width() - scaled.width()) / 2,
+                                 y + (imgBox.height() - scaled.height()) / 2,
+                                 scaled.width(), scaled.height());
+            painter.drawImage(drawRect, img);
+            painter.drawText(QRect(x, y + cellH - margin, cellW, margin),
+                             Qt::AlignCenter,
+                             QString("%1 (%2×%3)")
+                                 .arg(QFileInfo(toQString(inputs[i])).fileName())
+                                 .arg(processed.value().outputStats.width)
+                                 .arg(processed.value().outputStats.height));
+        } else {
+            if (renderedCount > 0) printer.newPage();
+            const QRect imgBox = pageRect.adjusted(margin, margin, -margin, -margin);
+            const QSize scaled = img.size().scaled(imgBox.size(), Qt::KeepAspectRatio);
+            const QRect drawRect(imgBox.left() + (imgBox.width() - scaled.width()) / 2,
+                                 imgBox.top() + (imgBox.height() - scaled.height()) / 2,
+                                 scaled.width(), scaled.height());
+            painter.drawImage(drawRect, img);
+        }
+        ++renderedCount;
+    }
+
+    painter.end();
+    statusBar()->showMessage(tr("Exported PDF (%1 image(s)): %2").arg(renderedCount).arg(pdfPath), 6000);
+}
+
+void MainWindow::onEraseStrokesEdited(const QVector<core::EraseStroke>& strokes) {
+    eraseStrokes_ = strokes;
+    eraseCountLabel_->setText(tr("%1 brush stroke(s) painted").arg(strokes.size()));
+    if (!strokes.isEmpty()) {
+        const QSignalBlocker b(eraseEnabledCheck_);
+        eraseEnabledCheck_->setChecked(true);
+    }
+    onOptionsChanged();
+}
+
+void MainWindow::onClearEraseStrokes() {
+    eraseStrokes_.clear();
+    previewWidget_->setEraseStrokes({});
+    eraseCountLabel_->setText(tr("0 brush stroke(s) painted"));
+    const QSignalBlocker b(eraseEnabledCheck_);
+    eraseEnabledCheck_->setChecked(false);
+    onOptionsChanged();
+}
+
+void MainWindow::onPerspectiveCornersEdited(const std::array<core::NormPoint2D, 4>& corners) {
+    perspectiveCorners_ = corners;
+    if (!perspectiveEnabledCheck_->isChecked()) {
+        const QSignalBlocker b(perspectiveEnabledCheck_);
+        perspectiveEnabledCheck_->setChecked(true);
+    }
+    onOptionsChanged();
+}
+
+void MainWindow::onResetPerspective() {
+    perspectiveCorners_ = {
+        core::NormPoint2D{0.0f, 0.0f}, core::NormPoint2D{1.0f, 0.0f},
+        core::NormPoint2D{1.0f, 1.0f}, core::NormPoint2D{0.0f, 1.0f}
+    };
+    previewWidget_->setPerspectiveCorners(perspectiveCorners_);
+    const QSignalBlocker b(perspectiveEnabledCheck_);
+    perspectiveEnabledCheck_->setChecked(false);
+    onOptionsChanged();
+}
+
+void MainWindow::onPickCutoutColor1() {
+    const QColor chosen = QColorDialog::getColor(cutoutColor1_, this, tr("Select Primary Backdrop Color"));
+    if (chosen.isValid()) {
+        cutoutColor1_ = chosen;
+        updateColorSwatchButton(cutoutColor1Btn_, cutoutColor1_);
+        onOptionsChanged();
+    }
+}
+
+void MainWindow::onPickCutoutColor2() {
+    const QColor chosen = QColorDialog::getColor(cutoutColor2_, this, tr("Select Secondary Gradient Color"));
+    if (chosen.isValid()) {
+        cutoutColor2_ = chosen;
+        updateColorSwatchButton(cutoutColor2Btn_, cutoutColor2_);
+        onOptionsChanged();
+    }
+}
+
+void MainWindow::onBrowseCutoutBgImage() {
+    const QString file = QFileDialog::getOpenFileName(
+        this, tr("Select Background Image"), QString(),
+        tr("Images (*.jpg *.jpeg *.png *.webp *.bmp);;All Files (*)"));
+    if (!file.isEmpty()) {
+        cutoutBgImageEdit_->setText(file);
+    }
+}
+
+void MainWindow::onBrowseWatermarkLogo() {
+    const QString file = QFileDialog::getOpenFileName(
+        this, tr("Select PNG Logo Watermark"), QString(),
+        tr("Images (*.png *.webp *.jpg *.jpeg);;All Files (*)"));
+    if (!file.isEmpty()) {
+        watermarkLogoEdit_->setText(file);
+    }
 }
 
 } // namespace pixelforge::ui

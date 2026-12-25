@@ -12,6 +12,7 @@
 #include <QTimer>
 #include <QVector>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -37,6 +38,8 @@ class QThread;
 namespace pixelforge::ui {
 
 class ComparisonPreviewWidget;
+class HistogramWidget;
+class ToneCurveWidget;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -95,6 +98,21 @@ private slots:
     void onRotateLeft();
     void onRotateRight();
     void onResetAllOptions();
+    void onToggleTheme();
+    void onCopyProcessedToClipboard();
+    void onPasteFromClipboard();
+    void onSaveProject();
+    void onLoadProject();
+    void onExportContactSheetPdf();
+    void onEraseStrokesEdited(const QVector<pixelforge::core::EraseStroke>& strokes);
+    void onClearEraseStrokes();
+    void onPerspectiveCornersEdited(const std::array<pixelforge::core::NormPoint2D, 4>& corners);
+    void onResetPerspective();
+    void onPickCutoutColor1();
+    void onPickCutoutColor2();
+    void onBrowseCutoutBgImage();
+    void onBrowseWatermarkLogo();
+    void onQueueItemChanged();
 
 private:
     void setupUi();
@@ -114,15 +132,29 @@ private:
     void loadThumbnailsAsync(const std::vector<std::pair<std::filesystem::path, QString>>& items);
     void installWheelGuard(QWidget* root);
     void pushUndoState(const core::ProcessingOptions& prevOptions,
-                       const QVector<QRect>& prevBoxes);
+                       const QVector<QRect>& prevBoxes,
+                       const QVector<core::EraseStroke>& prevErase,
+                       const std::array<core::NormPoint2D, 4>& prevPerspective);
     void restoreSnapshot(const core::ProcessingOptions& opts,
-                         const QVector<QRect>& boxes);
+                         const QVector<QRect>& boxes,
+                         const QVector<core::EraseStroke>& eraseStrokes,
+                         const std::array<core::NormPoint2D, 4>& perspectiveCorners);
     void updateUndoRedoActions();
+    void updateCheckedBatchCount();
+    [[nodiscard]] std::vector<std::filesystem::path> checkedQueuedFiles() const;
+    void syncHslChannelControls();
     void schedulePreview();
 
     struct EditorSnapshot {
         core::ProcessingOptions options;
         QVector<QRect> redactionBoxes;
+        QVector<core::EraseStroke> eraseStrokes;
+        std::array<core::NormPoint2D, 4> perspectiveCorners{
+            core::NormPoint2D{0.0f, 0.0f},
+            core::NormPoint2D{1.0f, 0.0f},
+            core::NormPoint2D{1.0f, 1.0f},
+            core::NormPoint2D{0.0f, 1.0f}
+        };
     };
 
     // Queue & state
@@ -150,12 +182,18 @@ private:
     // Toolbar actions
     QAction* undoAction_ = nullptr;
     QAction* redoAction_ = nullptr;
+    QAction* themeToggleAction_ = nullptr;
     QAction* splitModeAction_ = nullptr;
     QAction* sideBySideAction_ = nullptr;
     QAction* peekOriginalAction_ = nullptr;
     QAction* cropToolAction_ = nullptr;
     QAction* redactToolAction_ = nullptr;
+    QAction* eraseToolAction_ = nullptr;
+    QAction* perspectiveToolAction_ = nullptr;
+    QAction* gridOverlayAction_ = nullptr;
     QAction* watchFolderAction_ = nullptr;
+    bool darkThemeEnabled_ = true;
+    QImage lastProcessedQImage_;
 
     // Watch folder auto-pilot
     QFileSystemWatcher* watchWatcher_ = nullptr;
@@ -172,6 +210,7 @@ private:
 
     // Center panel
     ComparisonPreviewWidget* previewWidget_ = nullptr;
+    HistogramWidget* histogramWidget_ = nullptr;
     QProgressBar* previewProgressBar_ = nullptr;
     QLabel* previewStageLabel_ = nullptr;
     QLabel* originalStatsLabel_ = nullptr;
@@ -200,11 +239,13 @@ private:
     QCheckBox* stripExifCheck_ = nullptr;
     QLineEdit* outputDirEdit_ = nullptr;
     QLineEdit* suffixEdit_ = nullptr;
+    QLineEdit* namingTemplateEdit_ = nullptr;
 
-    // Tab 2: Enhance & Privacy Redact & Cutout
+    // Tab 2: Adjust (Tone, Curves, Split Tone, Unblur & Filters)
     QComboBox* filterCombo_ = nullptr;
     QSpinBox* filterIntensitySpin_ = nullptr;
     QCheckBox* autoEnhanceCheck_ = nullptr;
+    ToneCurveWidget* toneCurveWidget_ = nullptr;
     QDoubleSpinBox* exposureSpin_ = nullptr;
     QSpinBox* contrastSpin_ = nullptr;
     QSpinBox* highlightsSpin_ = nullptr;
@@ -217,15 +258,48 @@ private:
     QSpinBox* sharpenSpin_ = nullptr;
     QSpinBox* denoiseSpin_ = nullptr;
     QSpinBox* vignetteSpin_ = nullptr;
+    QSpinBox* splitShHueSpin_ = nullptr;
+    QSpinBox* splitShSatSpin_ = nullptr;
+    QSpinBox* splitHiHueSpin_ = nullptr;
+    QSpinBox* splitHiSatSpin_ = nullptr;
+    QSpinBox* splitBalanceSpin_ = nullptr;
 
+    // Tab 3: Color & FX (Photoshop HSL + CapCut Effects)
+    QComboBox* hslBandCombo_ = nullptr;
+    QSpinBox* hslHueSpin_ = nullptr;
+    QSpinBox* hslSatSpin_ = nullptr;
+    QSpinBox* hslLumSpin_ = nullptr;
+    std::array<core::HslChannelShift, 7> hslChannels_{};
+    QSpinBox* skinSmoothSpin_ = nullptr;
+    QSpinBox* halationSpin_ = nullptr;
+    QSpinBox* filmGrainSpin_ = nullptr;
+    QSpinBox* chromaticSpin_ = nullptr;
+    QSpinBox* comicStylizeSpin_ = nullptr;
+
+    // Tab 4: AI Studio, Background & Magic Eraser & Redact
+    QCheckBox* useGpuAiCheck_ = nullptr;
     QCheckBox* cutoutEnabledCheck_ = nullptr;
     QComboBox* cutoutEngineCombo_ = nullptr;
+    QComboBox* cutoutBgModeCombo_ = nullptr;
+    QSpinBox* cutoutBlurSpin_ = nullptr;
+    QSpinBox* cutoutRelightSpin_ = nullptr;
+    QPushButton* cutoutColor1Btn_ = nullptr;
+    QPushButton* cutoutColor2Btn_ = nullptr;
+    QColor cutoutColor1_{245, 247, 250};
+    QColor cutoutColor2_{30, 45, 90};
+    QLineEdit* cutoutBgImageEdit_ = nullptr;
     QSpinBox* cutoutInsetSpin_ = nullptr;
     QSpinBox* cutoutFeatherSpin_ = nullptr;
     QSpinBox* cutoutItersSpin_ = nullptr;
 
     QCheckBox* aiUpscaleCheck_ = nullptr;
     QComboBox* aiUpscaleFactorCombo_ = nullptr;
+
+    QCheckBox* eraseEnabledCheck_ = nullptr;
+    QPushButton* eraseToolBtn_ = nullptr;
+    QSpinBox* eraseBrushSpin_ = nullptr;
+    QLabel* eraseCountLabel_ = nullptr;
+    QVector<core::EraseStroke> eraseStrokes_;
 
     QCheckBox* redactEnabledCheck_ = nullptr;
     QCheckBox* redactAutoFacesCheck_ = nullptr;
@@ -235,7 +309,15 @@ private:
     QLabel* redactCountLabel_ = nullptr;
     QVector<QRect> redactionBoxes_;
 
-    // Tab 3: Transform (Resize & Crop)
+    // Tab 5: Transform (Resize, Rotate, Crop & Perspective Deskew)
+    QCheckBox* perspectiveEnabledCheck_ = nullptr;
+    QPushButton* perspectiveToolBtn_ = nullptr;
+    std::array<core::NormPoint2D, 4> perspectiveCorners_{
+        core::NormPoint2D{0.0f, 0.0f},
+        core::NormPoint2D{1.0f, 0.0f},
+        core::NormPoint2D{1.0f, 1.0f},
+        core::NormPoint2D{0.0f, 1.0f}
+    };
     QComboBox* resizeModeCombo_ = nullptr;
     QSpinBox* widthSpin_ = nullptr;
     QSpinBox* heightSpin_ = nullptr;
@@ -254,7 +336,7 @@ private:
     QSpinBox* cropHSpin_ = nullptr;
     QPushButton* resetCropBtn_ = nullptr;
 
-    // Tab 3: Studio & Brand (Canvas Pad & Watermark)
+    // Tab 6: Studio & Brand (Canvas Pad, Logo/Text Watermark & PDF)
     QCheckBox* padEnabledCheck_ = nullptr;
     QComboBox* padAspectCombo_ = nullptr;
     QSpinBox* padPercentSpin_ = nullptr;
@@ -263,7 +345,10 @@ private:
     QColor padBgColor_{255, 255, 255};
 
     QCheckBox* watermarkEnabledCheck_ = nullptr;
+    QComboBox* watermarkModeCombo_ = nullptr;
     QLineEdit* watermarkTextEdit_ = nullptr;
+    QLineEdit* watermarkLogoEdit_ = nullptr;
+    QDoubleSpinBox* watermarkLogoScaleSpin_ = nullptr;
     QComboBox* watermarkPosCombo_ = nullptr;
     QSpinBox* watermarkOpacitySpin_ = nullptr;
     QDoubleSpinBox* watermarkSizeSpin_ = nullptr;
@@ -275,6 +360,7 @@ private:
     QPushButton* saveAsBtn_ = nullptr;
     QPushButton* runBatchBtn_ = nullptr;
     QPushButton* cancelBatchBtn_ = nullptr;
+    QPushButton* exportPdfBtn_ = nullptr;
     QProgressBar* batchProgressBar_ = nullptr;
 };
 

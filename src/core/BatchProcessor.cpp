@@ -109,7 +109,11 @@ BatchSummary BatchProcessor::processBatch(const std::vector<std::filesystem::pat
                             outputDir,
                             processed.value().outputStats.format,
                             options.outputSuffix,
-                            options.allowOverwrite);
+                            options.allowOverwrite,
+                            options.namingTemplate,
+                            processed.value().outputStats.width,
+                            processed.value().outputStats.height,
+                            idx);
                         if (!outRes) {
                             item.success = false;
                             item.errorMessage = outRes.error().message;

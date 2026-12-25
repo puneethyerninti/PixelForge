@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(PixelForge
-    VERSION 1.2.0
-    DESCRIPTION "Offline cross-platform C++20, Qt 6, OpenCV & ONNX Runtime AI Image Studio"
+    VERSION 2.0.0
+    DESCRIPTION "Offline cross-platform C++20, Qt 6, OpenCV & ONNX Runtime GPU/AI Image Studio"
     LANGUAGES CXX
 )
 
@@ -19,13 +19,14 @@ set(CMAKE_AUTOUIC ON)
 
 # Find dependencies
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs photo)
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Concurrent)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Concurrent PrintSupport)
 
-# Find ONNX Runtime (D:/onnxruntime on Windows or system paths on Linux)
+# Find ONNX Runtime (prefer DirectML GPU package on Windows, fallback to CPU/Linux)
 set(ONNXRUNTIME_ROOT "" CACHE PATH "Path to ONNX Runtime root directory")
 set(_ort_hints
     "${ONNXRUNTIME_ROOT}"
     "$ENV{ONNXRUNTIME_ROOT}"
+    "D:/onnxruntime/onnxruntime-directml-1.24.4"
     "D:/onnxruntime/onnxruntime-win-x64-1.32.0"
     "/usr/local"
     "/usr"
@@ -34,15 +35,29 @@ set(_ort_hints
 find_path(ONNXRUNTIME_INCLUDE_DIR
     NAMES onnxruntime_cxx_api.h
     HINTS ${_ort_hints}
-    PATH_SUFFIXES include include/onnxruntime include/onnxruntime/core/session
+    PATH_SUFFIXES
+        include
+        include/onnxruntime
+        include/onnxruntime/core/session
+        build/native/include
     REQUIRED
 )
 
 find_library(ONNXRUNTIME_LIBRARY
     NAMES onnxruntime
     HINTS ${_ort_hints}
-    PATH_SUFFIXES lib lib64
+    PATH_SUFFIXES
+        lib
+        lib64
+        runtimes/win-x64/native
+        build/native/lib/x64
     REQUIRED
+)
+
+find_path(ONNXRUNTIME_DML_INCLUDE_DIR
+    NAMES dml_provider_factory.h
+    HINTS "${ONNXRUNTIME_INCLUDE_DIR}" ${_ort_hints}
+    PATH_SUFFIXES include build/native/include
 )
 
 # ==============================================================================
@@ -76,6 +91,13 @@ target_link_libraries(PixelForgeCore
         ${ONNXRUNTIME_LIBRARY}
 )
 
+if(ONNXRUNTIME_DML_INCLUDE_DIR)
+    target_compile_definitions(PixelForgeCore PUBLIC PIXELFORGE_HAS_DIRECTML=1)
+    message(STATUS "ONNX Runtime DirectML GPU acceleration enabled: ${ONNXRUNTIME_DML_INCLUDE_DIR}")
+else()
+    message(STATUS "ONNX Runtime DirectML headers not found; using CPU inference.")
+endif()
+
 if(MSVC)
     target_compile_options(PixelForgeCore PRIVATE /W4 /permissive- /utf-8)
 else()
@@ -91,6 +113,10 @@ set(PIXELFORGE_UI_SOURCES
     src/ui/Theme.cpp
     src/ui/PresetManager.hpp
     src/ui/PresetManager.cpp
+    src/ui/HistogramWidget.hpp
+    src/ui/HistogramWidget.cpp
+    src/ui/ToneCurveWidget.hpp
+    src/ui/ToneCurveWidget.cpp
     src/ui/ComparisonPreviewWidget.hpp
     src/ui/ComparisonPreviewWidget.cpp
     src/ui/ImageWorkers.hpp
@@ -118,12 +144,20 @@ target_link_libraries(PixelForge
         Qt6::Gui
         Qt6::Widgets
         Qt6::Concurrent
+        Qt6::PrintSupport
 )
 
 if(WIN32)
     set_target_properties(PixelForge PROPERTIES
         WIN32_EXECUTABLE ON
     )
+endif()
+
+if(ONNXRUNTIME_DML_INCLUDE_DIR)
+    target_compile_definitions(PixelForgeCore PUBLIC PIXELFORGE_HAS_DIRECTML=1)
+    message(STATUS "ONNX Runtime DirectML GPU acceleration enabled: ${ONNXRUNTIME_DML_INCLUDE_DIR}")
+else()
+    message(STATUS "ONNX Runtime DirectML headers not found; using CPU inference.")
 endif()
 
 if(MSVC)
@@ -189,7 +223,14 @@ if(PIXELFORGE_BUILD_CLI)
         PRIVATE
             PixelForgeCore
     )
-    if(MSVC)
+    if(ONNXRUNTIME_DML_INCLUDE_DIR)
+    target_compile_definitions(PixelForgeCore PUBLIC PIXELFORGE_HAS_DIRECTML=1)
+    message(STATUS "ONNX Runtime DirectML GPU acceleration enabled: ${ONNXRUNTIME_DML_INCLUDE_DIR}")
+else()
+    message(STATUS "ONNX Runtime DirectML headers not found; using CPU inference.")
+endif()
+
+if(MSVC)
         target_compile_options(PixelForgeCLI PRIVATE /W4 /permissive- /utf-8)
     else()
         target_compile_options(PixelForgeCLI PRIVATE -Wall -Wextra -Wpedantic)
@@ -212,7 +253,14 @@ if(PIXELFORGE_BUILD_TESTS)
         PRIVATE
             PIXELFORGE_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/models"
     )
-    if(MSVC)
+    if(ONNXRUNTIME_DML_INCLUDE_DIR)
+    target_compile_definitions(PixelForgeCore PUBLIC PIXELFORGE_HAS_DIRECTML=1)
+    message(STATUS "ONNX Runtime DirectML GPU acceleration enabled: ${ONNXRUNTIME_DML_INCLUDE_DIR}")
+else()
+    message(STATUS "ONNX Runtime DirectML headers not found; using CPU inference.")
+endif()
+
+if(MSVC)
         target_compile_options(PixelForgeTests PRIVATE /W4 /permissive- /utf-8)
     else()
         target_compile_options(PixelForgeTests PRIVATE -Wall -Wextra -Wpedantic)

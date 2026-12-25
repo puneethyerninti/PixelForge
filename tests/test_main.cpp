@@ -707,6 +707,95 @@ void testStageCacheFiltersDeblurAndTransforms() {
               "Rotate 90 on 64x48 must produce 48x64");
 }
 
+void testV2PhotoshopCapCutAndBackgroundStudio(const TempDirGuard& tmp) {
+    const std::filesystem::path modelsDir = defaultTestModelsDir();
+    const cv::Mat img = makeTexturedTestImage(160, 120, 3);
+    std::vector<uint8_t> pngBytes;
+    PF_ASSERT(cv::imencode(".png", img, pngBytes), "Encode v2 test PNG failed");
+    auto decoded = ImageProcessor::loadFromMemory(pngBytes, "v2test.png");
+    PF_ASSERT(decoded.hasValue(), "Load v2test PNG failed");
+
+    // 1. 4-Corner Perspective Deskew + Magic Eraser Brush + StageCache
+    ProcessingStageCache cache;
+    ProcessingOptions opts;
+    opts.outputFormat = ImageFormat::Png;
+    opts.perspective.enabled = true;
+    opts.perspective.corners = {
+        NormPoint2D{0.08f, 0.08f}, NormPoint2D{0.92f, 0.10f},
+        NormPoint2D{0.90f, 0.90f}, NormPoint2D{0.06f, 0.92f}
+    };
+    opts.erase.enabled = true;
+    EraseStroke stroke;
+    stroke.radiusPx = 12;
+    stroke.referenceDim = 160;
+    stroke.points = {NormPoint2D{0.3f, 0.3f}, NormPoint2D{0.6f, 0.6f}};
+    opts.erase.strokes.push_back(stroke);
+
+    // 2. Photoshop 7-Channel HSL + ToneCurve + SplitTone + CapCut Creative FX + Histogram
+    opts.enhance.curve.points = {0.02f, 0.22f, 0.56f, 0.80f, 0.98f};
+    opts.enhance.hsl.channels[5].hue = 10;
+    opts.enhance.hsl.channels[5].sat = 25;
+    opts.enhance.splitTone.shadowHue = 215;
+    opts.enhance.splitTone.shadowSat = 25;
+    opts.enhance.fx.skinSmooth = 25;
+    opts.enhance.fx.halationGlow = 20;
+    opts.enhance.fx.filmGrain = 18;
+    opts.enhance.fx.chromaticAberration = 20;
+    opts.enhance.filter = PhotoFilter::CyberNeon;
+    opts.enhance.filterIntensity = 75;
+
+    auto res1 = ImageProcessor::processDecoded(decoded.value(), opts, nullptr, {}, &cache);
+    PF_ASSERT(res1.hasValue(), "v2 Photoshop/CapCut pipeline failed");
+    PF_ASSERT(!cache.erasedMat.empty(), "StageCache must populate erasedMat");
+    PF_ASSERT(res1.value().histogram.maxChannelCount > 0, "ProcessedImage must return live HistogramData");
+
+    // 3. AI Background Studio: Portrait Bokeh + Color Splash + PNG Logo Watermark
+    cv::Mat logoMat(48, 48, CV_8UC4, cv::Scalar(40, 200, 255, 220));
+    const auto logoPath = tmp.path / "brand_logo.png";
+    std::vector<uint8_t> logoBytes;
+    PF_ASSERT(cv::imencode(".png", logoMat, logoBytes), "Encode logo PNG failed");
+    writeBytes(logoPath, logoBytes);
+
+    ProcessingOptions studioOpts;
+    studioOpts.outputFormat = ImageFormat::Jpeg;
+    studioOpts.quality = 90;
+    studioOpts.modelsDir = modelsDir;
+    studioOpts.cutout.enabled = true;
+    studioOpts.cutout.useNeuralAi = true;
+    studioOpts.cutout.backgroundMode = CutoutBackgroundMode::PortraitBokeh;
+    studioOpts.cutout.backgroundBlurRadius = 22;
+    studioOpts.watermark.enabled = true;
+    studioOpts.watermark.mode = WatermarkMode::TextAndLogo;
+    studioOpts.watermark.logoPath = logoPath.string();
+    studioOpts.watermark.logoScalePercent = 18.0;
+
+    ProcessingStageCache studioCache;
+    auto bokehRes = ImageProcessor::processDecoded(decoded.value(), studioOpts, nullptr, {}, &studioCache);
+    PF_ASSERT(bokehRes.hasValue(), "Portrait Bokeh + TextAndLogo Watermark failed");
+    PF_ASSERT(bokehRes.value().outputStats.channels == 3, "Portrait Bokeh composited JPEG must be 3-channel");
+
+    // Switching Bokeh -> ColorSplash must reuse cached cutoutMat without re-running RMBG-1.4
+    bool sawRmbgStage = false;
+    studioOpts.cutout.backgroundMode = CutoutBackgroundMode::ColorSplash;
+    auto splashRes = ImageProcessor::processDecoded(
+        decoded.value(), studioOpts, nullptr,
+        [&](int, const std::string& stage) {
+            if (stage.find("RMBG-1.4") != std::string::npos) sawRmbgStage = true;
+        },
+        &studioCache);
+    PF_ASSERT(splashRes.hasValue(), "Color Splash studio composite failed");
+    PF_ASSERT(!sawRmbgStage, "Background mode switch must reuse cached AI cutoutMat");
+
+    // 4. Custom Naming Template & Original Overwrite Safety
+    const auto srcImg = tmp.path / "sample.png";
+    writeBytes(srcImg, pngBytes);
+    auto safeNamed = ImageProcessor::buildSafeOutputPath(
+        srcImg, tmp.path, ImageFormat::WebP, "_proc", false, "{name}_{w}x{h}_{fmt}", 160, 120, 0);
+    PF_ASSERT(safeNamed.hasValue(), "Naming template output path failed");
+    PF_ASSERT(safeNamed.value().filename().string() == "sample_160x120_webp.webp",
+              "Naming template mismatch");
+}
+
 } // namespace
 
 int main() {
@@ -727,8 +816,9 @@ int main() {
         testDuplicateDetector(tmp);
         testNeuralAiEngine();
         testStageCacheFiltersDeblurAndTransforms();
+        testV2PhotoshopCapCutAndBackgroundStudio(tmp);
 
-        std::cout << "[PASS] All PixelForgeCore Pro + Neural AI tests passed.\n";
+        std::cout << "[PASS] All PixelForgeCore v2.0 + DirectML/Neural AI tests passed.\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "[FAIL] " << ex.what() << '\n';

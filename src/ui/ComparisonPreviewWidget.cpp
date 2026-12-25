@@ -77,6 +77,10 @@ void ComparisonPreviewWidget::setCropMode(bool enabled) {
     if (enabled) {
         redactMode_ = false;
         drawingRedact_ = false;
+        eraseMode_ = false;
+        drawingErase_ = false;
+        perspectiveMode_ = false;
+        activePerspectiveHandle_ = -1;
     }
     if (cropMode_ && cropRect_.isNull() && !beforeImage_.isNull()) {
         cropRect_ = beforeImage_.rect();
@@ -89,8 +93,60 @@ void ComparisonPreviewWidget::setRedactMode(bool enabled) {
     if (enabled) {
         cropMode_ = false;
         cropHandle_ = CropDragHandle::None;
+        eraseMode_ = false;
+        drawingErase_ = false;
+        perspectiveMode_ = false;
+        activePerspectiveHandle_ = -1;
     }
     drawingRedact_ = false;
+    update();
+}
+
+void ComparisonPreviewWidget::setEraseMode(bool enabled) {
+    eraseMode_ = enabled;
+    if (enabled) {
+        cropMode_ = false;
+        cropHandle_ = CropDragHandle::None;
+        redactMode_ = false;
+        drawingRedact_ = false;
+        perspectiveMode_ = false;
+        activePerspectiveHandle_ = -1;
+    }
+    drawingErase_ = false;
+    update();
+}
+
+void ComparisonPreviewWidget::setEraseBrushRadius(int radiusPx) {
+    eraseBrushRadius_ = std::clamp(radiusPx, 4, 80);
+    if (eraseMode_) update();
+}
+
+void ComparisonPreviewWidget::setEraseStrokes(const QVector<core::EraseStroke>& strokes) {
+    eraseStrokes_ = strokes;
+    update();
+}
+
+void ComparisonPreviewWidget::setPerspectiveMode(bool enabled) {
+    perspectiveMode_ = enabled;
+    if (enabled) {
+        cropMode_ = false;
+        cropHandle_ = CropDragHandle::None;
+        redactMode_ = false;
+        drawingRedact_ = false;
+        eraseMode_ = false;
+        drawingErase_ = false;
+    }
+    activePerspectiveHandle_ = -1;
+    update();
+}
+
+void ComparisonPreviewWidget::setPerspectiveCorners(const std::array<core::NormPoint2D, 4>& corners) {
+    perspectiveCorners_ = corners;
+    update();
+}
+
+void ComparisonPreviewWidget::setGridOverlay(bool enabled) {
+    gridOverlay_ = enabled;
     update();
 }
 
@@ -416,6 +472,89 @@ void ComparisonPreviewWidget::paintEvent(QPaintEvent* /*event*/) {
         return;
     }
 
+    if (eraseMode_) {
+        const QImage& disp = afterImage_.isNull() ? beforeImage_ : afterImage_;
+        const QRectF target = fittedRectForImage(disp.size(), canvasBounds);
+        drawCheckerboard(painter, target);
+        painter.drawImage(target, disp);
+
+        auto drawStroke = [&](const core::EraseStroke& st, const QColor& col) {
+            if (st.points.empty()) return;
+            const double screenScale = std::max(target.width(), target.height()) / std::max(100, st.referenceDim);
+            const double penW = std::max(4.0, st.radiusPx * 2.0 * screenScale);
+            painter.setPen(QPen(col, penW, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            QPainterPath path;
+            auto toScr = [&](const core::NormPoint2D& np) {
+                return QPointF(target.left() + np.x * target.width(),
+                               target.top() + np.y * target.height());
+            };
+            path.moveTo(toScr(st.points.front()));
+            for (std::size_t i = 1; i < st.points.size(); ++i) {
+                path.lineTo(toScr(st.points[i]));
+            }
+            painter.drawPath(path);
+        };
+
+        for (const auto& s : eraseStrokes_) {
+            drawStroke(s, QColor(244, 63, 94, 80));
+        }
+        if (drawingErase_) {
+            drawStroke(activeEraseStroke_, QColor(251, 113, 133, 145));
+        }
+
+        if (target.contains(hoverPos_)) {
+            const double ref = static_cast<double>(std::max(1, std::max(beforeImage_.width(), beforeImage_.height())));
+            const double r = std::max(4.0, eraseBrushRadius_ * std::max(target.width(), target.height()) / ref);
+            painter.setPen(QPen(QColor(255, 255, 255, 220), 1.5));
+            painter.setBrush(QColor(244, 63, 94, 45));
+            painter.drawEllipse(hoverPos_, r, r);
+        }
+
+        drawBadge(painter, QPointF(22, 22),
+                  tr("MAGIC ERASER: Paint blemishes/objects (%1 strokes)").arg(eraseStrokes_.size()),
+                  QColor(244, 63, 94));
+        drawBadgeRightAligned(painter, width() - 22, height() - 36, zoomLabel, QColor(79, 142, 247));
+        return;
+    }
+
+    if (perspectiveMode_) {
+        const QRectF target = fittedRectForImage(beforeImage_.size(), canvasBounds);
+        drawCheckerboard(painter, target);
+        painter.drawImage(target, beforeImage_);
+
+        std::array<QPointF, 4> pts;
+        for (int i = 0; i < 4; ++i) {
+            pts[i] = QPointF(
+                target.left() + perspectiveCorners_[static_cast<std::size_t>(i)].x * target.width(),
+                target.top() + perspectiveCorners_[static_cast<std::size_t>(i)].y * target.height());
+        }
+
+        QPolygonF poly;
+        for (const auto& pt : pts) poly << pt;
+        painter.setPen(QPen(QColor(56, 211, 153), 2.2, Qt::DashLine));
+        painter.setBrush(QColor(56, 211, 153, 28));
+        painter.drawPolygon(poly);
+
+        static const std::array<QString, 4> kCornerTags{
+            QStringLiteral("1 TL"), QStringLiteral("2 TR"),
+            QStringLiteral("3 BR"), QStringLiteral("4 BL")
+        };
+        for (int i = 0; i < 4; ++i) {
+            const bool active = (i == activePerspectiveHandle_);
+            painter.setPen(QPen(Qt::white, 2));
+            painter.setBrush(active ? QColor(56, 211, 153) : QColor(30, 38, 52));
+            painter.drawEllipse(pts[i], 8, 8);
+            painter.setPen(QColor(56, 211, 153));
+            painter.drawText(pts[i] + QPointF(10, -8), kCornerTags[static_cast<std::size_t>(i)]);
+        }
+
+        drawBadge(painter, QPointF(22, 22),
+                  tr("PERSPECTIVE DESKEW: Drag 4 corners to straighten documents/signs"),
+                  QColor(56, 211, 153));
+        drawBadgeRightAligned(painter, width() - 22, height() - 36, zoomLabel, QColor(79, 142, 247));
+        return;
+    }
+
     if (peekOriginal_) {
         const QRectF target = fittedRectForImage(beforeImage_.size(), canvasBounds);
         drawCheckerboard(painter, target);
@@ -482,6 +621,17 @@ void ComparisonPreviewWidget::paintEvent(QPaintEvent* /*event*/) {
 
     drawBadge(painter, QPointF(22, 22), beforeLabel_, QColor(142, 151, 168));
     drawBadgeRightAligned(painter, width() - 22, 22, afterLabel_, QColor(56, 211, 153));
+    if (gridOverlay_) {
+        painter.setPen(QPen(QColor(255, 255, 255, 70), 1, Qt::DashLine));
+        const double x1 = afterTarget.left() + afterTarget.width() / 3.0;
+        const double x2 = afterTarget.left() + 2.0 * afterTarget.width() / 3.0;
+        const double y1 = afterTarget.top() + afterTarget.height() / 3.0;
+        const double y2 = afterTarget.top() + 2.0 * afterTarget.height() / 3.0;
+        painter.drawLine(QPointF(x1, afterTarget.top()), QPointF(x1, afterTarget.bottom()));
+        painter.drawLine(QPointF(x2, afterTarget.top()), QPointF(x2, afterTarget.bottom()));
+        painter.drawLine(QPointF(afterTarget.left(), y1), QPointF(afterTarget.right(), y1));
+        painter.drawLine(QPointF(afterTarget.left(), y2), QPointF(afterTarget.right(), y2));
+    }
     drawBadgeRightAligned(painter, width() - 22, height() - 36, zoomLabel, QColor(79, 142, 247));
 }
 
@@ -495,6 +645,43 @@ void ComparisonPreviewWidget::mousePressEvent(QMouseEvent* event) {
         panning_ = true;
         lastPanPos_ = event->position();
         setCursor(Qt::ClosedHandCursor);
+        return;
+    }
+
+    if (eraseMode_ && event->button() == Qt::LeftButton) {
+        const QImage& disp = afterImage_.isNull() ? beforeImage_ : afterImage_;
+        const QRectF canvasBounds = QRectF(rect()).adjusted(14, 14, -14, -14);
+        const QRectF target = fittedRectForImage(disp.size(), canvasBounds);
+        if (target.width() > 1 && target.height() > 1) {
+            const float nx = static_cast<float>(std::clamp((event->position().x() - target.left()) / target.width(), 0.0, 1.0));
+            const float ny = static_cast<float>(std::clamp((event->position().y() - target.top()) / target.height(), 0.0, 1.0));
+            drawingErase_ = true;
+            activeEraseStroke_ = core::EraseStroke{};
+            activeEraseStroke_.radiusPx = eraseBrushRadius_;
+            activeEraseStroke_.referenceDim = std::max(100, std::max(disp.width(), disp.height()));
+            activeEraseStroke_.points.push_back(core::NormPoint2D{nx, ny});
+            update();
+        }
+        return;
+    }
+
+    if (perspectiveMode_ && event->button() == Qt::LeftButton) {
+        const QRectF canvasBounds = QRectF(rect()).adjusted(14, 14, -14, -14);
+        const QRectF target = fittedRectForImage(beforeImage_.size(), canvasBounds);
+        int bestIdx = -1;
+        qreal bestDist = 20.0;
+        for (int i = 0; i < 4; ++i) {
+            const QPointF p(
+                target.left() + perspectiveCorners_[static_cast<std::size_t>(i)].x * target.width(),
+                target.top() + perspectiveCorners_[static_cast<std::size_t>(i)].y * target.height());
+            const qreal d = QLineF(event->position(), p).length();
+            if (d < bestDist) {
+                bestDist = d;
+                bestIdx = i;
+            }
+        }
+        activePerspectiveHandle_ = bestIdx;
+        update();
         return;
     }
 
@@ -530,11 +717,42 @@ void ComparisonPreviewWidget::mousePressEvent(QMouseEvent* event) {
 }
 
 void ComparisonPreviewWidget::mouseMoveEvent(QMouseEvent* event) {
+    hoverPos_ = event->position();
     if (panning_) {
         const QPointF delta = event->position() - lastPanPos_;
         lastPanPos_ = event->position();
         panOffset_ += delta;
         update();
+        return;
+    }
+
+    if (eraseMode_) {
+        if (drawingErase_) {
+            const QImage& disp = afterImage_.isNull() ? beforeImage_ : afterImage_;
+            const QRectF canvasBounds = QRectF(rect()).adjusted(14, 14, -14, -14);
+            const QRectF target = fittedRectForImage(disp.size(), canvasBounds);
+            if (target.width() > 1 && target.height() > 1) {
+                const float nx = static_cast<float>(std::clamp((event->position().x() - target.left()) / target.width(), 0.0, 1.0));
+                const float ny = static_cast<float>(std::clamp((event->position().y() - target.top()) / target.height(), 0.0, 1.0));
+                activeEraseStroke_.points.push_back(core::NormPoint2D{nx, ny});
+            }
+        }
+        setCursor(Qt::BlankCursor);
+        update();
+        return;
+    }
+
+    if (perspectiveMode_) {
+        if (activePerspectiveHandle_ >= 0 && activePerspectiveHandle_ < 4) {
+            const QRectF canvasBounds = QRectF(rect()).adjusted(14, 14, -14, -14);
+            const QRectF target = fittedRectForImage(beforeImage_.size(), canvasBounds);
+            const float nx = static_cast<float>(std::clamp((event->position().x() - target.left()) / std::max(1.0, target.width()), 0.0, 1.0));
+            const float ny = static_cast<float>(std::clamp((event->position().y() - target.top()) / std::max(1.0, target.height()), 0.0, 1.0));
+            perspectiveCorners_[static_cast<std::size_t>(activePerspectiveHandle_)] = core::NormPoint2D{nx, ny};
+            emit perspectiveCornersChanged(perspectiveCorners_);
+            update();
+        }
+        setCursor(Qt::CrossCursor);
         return;
     }
 
@@ -645,6 +863,20 @@ void ComparisonPreviewWidget::mouseReleaseEvent(QMouseEvent* event) {
     if (panning_) {
         panning_ = false;
         setCursor(Qt::ArrowCursor);
+    }
+    if (drawingErase_) {
+        drawingErase_ = false;
+        if (!activeEraseStroke_.points.empty()) {
+            eraseStrokes_.push_back(std::move(activeEraseStroke_));
+            activeEraseStroke_ = core::EraseStroke{};
+            emit eraseStrokesChanged(eraseStrokes_);
+        }
+        update();
+    }
+    if (activePerspectiveHandle_ >= 0) {
+        activePerspectiveHandle_ = -1;
+        emit perspectiveCornersChanged(perspectiveCorners_);
+        update();
     }
     if (drawingRedact_) {
         drawingRedact_ = false;

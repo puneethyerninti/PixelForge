@@ -1,9 +1,9 @@
 param(
-    [string]$Version = "1.2.0",
+    [string]$Version = "2.0.0",
     [string]$QtPrefix = "D:\Qt\6.12.1\msvc2022_64",
     [string]$VcpkgToolchain = "D:\VisualStudio\Community\VC\vcpkg\scripts\buildsystems\vcpkg.cmake",
     [string]$VcpkgInstalled = "D:\vcpkg_installed",
-    [string]$OnnxRuntimeRoot = "D:\onnxruntime\onnxruntime-win-x64-1.32.0"
+    [string]$OnnxRuntimeRoot = "D:\onnxruntime\onnxruntime-directml-1.24.4"
 )
 
 $ErrorActionPreference = "Stop"
