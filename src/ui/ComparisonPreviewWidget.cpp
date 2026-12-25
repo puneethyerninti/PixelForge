@@ -42,6 +42,8 @@ void ComparisonPreviewWidget::setBeforeImage(const QImage& beforeImage) {
         cropRect_ = QRect();
     }
     fitToWindow_ = true;
+    zoomFactor_ = 1.0;
+    splitRatio_ = 0.5;
     panOffset_ = QPointF(0.0, 0.0);
     update();
 }
@@ -395,7 +397,7 @@ void ComparisonPreviewWidget::paintEvent(QPaintEvent* /*event*/) {
 
     if (cropMode_) {
         const QRectF target = fittedRectForImage(beforeImage_.size(), canvasBounds);
-        drawCheckerboard(painter, target);
+        if (beforeImage_.hasAlphaChannel()) drawCheckerboard(painter, target);
         painter.drawImage(target, beforeImage_);
 
         if (!cropRect_.isEmpty()) {
@@ -445,7 +447,7 @@ void ComparisonPreviewWidget::paintEvent(QPaintEvent* /*event*/) {
 
     if (redactMode_) {
         const QRectF target = fittedRectForImage(beforeImage_.size(), canvasBounds);
-        drawCheckerboard(painter, target);
+        if (beforeImage_.hasAlphaChannel()) drawCheckerboard(painter, target);
         painter.drawImage(target, beforeImage_);
 
         auto drawBox = [&](const QRect& box, const QString& tag, const QColor& col) {
@@ -475,7 +477,7 @@ void ComparisonPreviewWidget::paintEvent(QPaintEvent* /*event*/) {
     if (eraseMode_) {
         const QImage& disp = afterImage_.isNull() ? beforeImage_ : afterImage_;
         const QRectF target = fittedRectForImage(disp.size(), canvasBounds);
-        drawCheckerboard(painter, target);
+        if (disp.hasAlphaChannel()) drawCheckerboard(painter, target);
         painter.drawImage(target, disp);
 
         auto drawStroke = [&](const core::EraseStroke& st, const QColor& col) {
@@ -519,7 +521,7 @@ void ComparisonPreviewWidget::paintEvent(QPaintEvent* /*event*/) {
 
     if (perspectiveMode_) {
         const QRectF target = fittedRectForImage(beforeImage_.size(), canvasBounds);
-        drawCheckerboard(painter, target);
+        if (beforeImage_.hasAlphaChannel()) drawCheckerboard(painter, target);
         painter.drawImage(target, beforeImage_);
 
         std::array<QPointF, 4> pts;
@@ -557,7 +559,7 @@ void ComparisonPreviewWidget::paintEvent(QPaintEvent* /*event*/) {
 
     if (peekOriginal_) {
         const QRectF target = fittedRectForImage(beforeImage_.size(), canvasBounds);
-        drawCheckerboard(painter, target);
+        if (beforeImage_.hasAlphaChannel()) drawCheckerboard(painter, target);
         painter.drawImage(target, beforeImage_);
         drawBadge(painter, QPointF(22, 22), beforeLabel_ + tr(" (PEEK)"), QColor(245, 158, 11));
         drawBadgeRightAligned(painter, width() - 22, height() - 36, zoomLabel, QColor(79, 142, 247));
@@ -570,13 +572,13 @@ void ComparisonPreviewWidget::paintEvent(QPaintEvent* /*event*/) {
         const QRectF rightBounds(canvasBounds.left() + halfW + 12.0, canvasBounds.top(), halfW, canvasBounds.height());
 
         const QRectF leftTarget = fittedRectForImage(beforeImage_.size(), leftBounds);
-        drawCheckerboard(painter, leftTarget);
+        if (beforeImage_.hasAlphaChannel()) drawCheckerboard(painter, leftTarget);
         painter.drawImage(leftTarget, beforeImage_);
         drawBadge(painter, leftBounds.topLeft() + QPointF(8, 8), beforeLabel_, QColor(142, 151, 168));
 
         const QImage& rightImg = afterImage_.isNull() ? beforeImage_ : afterImage_;
         const QRectF rightTarget = fittedRectForImage(rightImg.size(), rightBounds);
-        drawCheckerboard(painter, rightTarget);
+        if (rightImg.hasAlphaChannel()) drawCheckerboard(painter, rightTarget);
         painter.drawImage(rightTarget, rightImg);
         drawBadge(painter, rightBounds.topLeft() + QPointF(8, 8), afterLabel_, QColor(56, 211, 153));
 
@@ -587,21 +589,27 @@ void ComparisonPreviewWidget::paintEvent(QPaintEvent* /*event*/) {
         return;
     }
 
-    // SplitSlider mode
+    // SplitSlider mode: align After onto Before's display rect whenever aspect matches
+    // so Resize / 2x-4x AI Upscale compare seamlessly without shrinking/jumping across the divider.
     const double splitX = std::clamp(splitRatio_, 0.02, 0.98) * width();
     const QRectF beforeTarget = fittedRectForImage(beforeImage_.size(), canvasBounds);
     const QImage& afterImg = afterImage_.isNull() ? beforeImage_ : afterImage_;
-    const QRectF afterTarget = fittedRectForImage(afterImg.size(), canvasBounds);
+    const double beforeAspect = static_cast<double>(beforeImage_.width()) / std::max(1, beforeImage_.height());
+    const double afterAspect = static_cast<double>(afterImg.width()) / std::max(1, afterImg.height());
+    const bool sameAspect = std::abs(beforeAspect - afterAspect) <= 0.02;
+    const QRectF afterTarget = sameAspect
+        ? beforeTarget
+        : fittedRectForImage(afterImg.size(), canvasBounds);
 
     painter.save();
     painter.setClipRect(QRectF(0, 0, splitX, height()));
-    drawCheckerboard(painter, beforeTarget);
+    if (beforeImage_.hasAlphaChannel()) drawCheckerboard(painter, beforeTarget);
     painter.drawImage(beforeTarget, beforeImage_);
     painter.restore();
 
     painter.save();
     painter.setClipRect(QRectF(splitX, 0, width() - splitX, height()));
-    drawCheckerboard(painter, afterTarget);
+    if (afterImg.hasAlphaChannel()) drawCheckerboard(painter, afterTarget);
     painter.drawImage(afterTarget, afterImg);
     painter.restore();
 
@@ -701,10 +709,6 @@ void ComparisonPreviewWidget::mousePressEvent(QMouseEvent* event) {
         cropHandle_ = hitTestCropHandle(event->position(), target);
         cropDragStartImg_ = widgetToImagePoint(event->position(), target);
         cropDragInitialRect_ = cropRect_;
-
-        if (cropHandle_ == CropDragHandle::NewBox) {
-            cropRect_ = QRect(cropDragStartImg_, QSize(1, 1));
-        }
         update();
         return;
     }
@@ -816,9 +820,9 @@ void ComparisonPreviewWidget::mouseMoveEvent(QMouseEvent* event) {
                 break;
         }
 
-        if (cropRect_.width() < 1) cropRect_.setWidth(1);
-        if (cropRect_.height() < 1) cropRect_.setHeight(1);
-        emit cropRectEdited(cropRect_);
+        if (cropRect_.width() >= 8 && cropRect_.height() >= 8) {
+            emit cropRectEdited(cropRect_);
+        }
         update();
         return;
     }
@@ -888,9 +892,13 @@ void ComparisonPreviewWidget::mouseReleaseEvent(QMouseEvent* event) {
         update();
     }
     if (cropHandle_ != CropDragHandle::None) {
+        const auto finishedHandle = cropHandle_;
         cropHandle_ = CropDragHandle::None;
-        if (cropRect_.width() >= 2 && cropRect_.height() >= 2) {
+        if (cropRect_.width() >= 8 && cropRect_.height() >= 8) {
             emit cropRectEdited(cropRect_);
+        } else if (finishedHandle == CropDragHandle::NewBox) {
+            cropRect_ = cropDragInitialRect_;
+            update();
         }
     }
     if (draggingSplit_ && event->button() == Qt::LeftButton) {

@@ -293,6 +293,7 @@ void PresetManager::writeOptionsToSettings(QSettings& s, const core::ProcessingO
     s.setValue("aiUpscale/enabled", opts.aiUpscale.enabled);
     s.setValue("aiUpscale/scaleFactor", opts.aiUpscale.scaleFactor);
 
+    s.setValue("redaction/enabled", opts.redaction.enabled);
     s.setValue("redaction/autoRedactFaces", opts.redaction.autoRedactFaces);
     s.setValue("redaction/style", static_cast<int>(opts.redaction.style));
     s.setValue("redaction/strength", opts.redaction.strength);
@@ -403,6 +404,7 @@ core::ProcessingOptions PresetManager::readOptionsFromSettings(const QSettings& 
     opts.aiUpscale.enabled = s.value("aiUpscale/enabled", false).toBool();
     opts.aiUpscale.scaleFactor = s.value("aiUpscale/scaleFactor", 2).toInt();
 
+    opts.redaction.enabled = s.value("redaction/enabled", false).toBool();
     opts.redaction.autoRedactFaces = s.value("redaction/autoRedactFaces", false).toBool();
     opts.redaction.style = static_cast<core::RedactionStyle>(s.value("redaction/style", 0).toInt());
     opts.redaction.strength = s.value("redaction/strength", 18).toInt();

@@ -140,6 +140,7 @@ private:
                          const QVector<core::EraseStroke>& eraseStrokes,
                          const std::array<core::NormPoint2D, 4>& perspectiveCorners);
     void updateUndoRedoActions();
+    void updateSectionEnabledStates();
     void updateCheckedBatchCount();
     [[nodiscard]] std::vector<std::filesystem::path> checkedQueuedFiles() const;
     void syncHslChannelControls();
@@ -289,6 +290,7 @@ private:
     QColor cutoutColor1_{245, 247, 250};
     QColor cutoutColor2_{30, 45, 90};
     QLineEdit* cutoutBgImageEdit_ = nullptr;
+    QPushButton* cutoutBgBrowseBtn_ = nullptr;
     QSpinBox* cutoutInsetSpin_ = nullptr;
     QSpinBox* cutoutFeatherSpin_ = nullptr;
     QSpinBox* cutoutItersSpin_ = nullptr;
@@ -349,6 +351,7 @@ private:
     QComboBox* watermarkModeCombo_ = nullptr;
     QLineEdit* watermarkTextEdit_ = nullptr;
     QLineEdit* watermarkLogoEdit_ = nullptr;
+    QPushButton* wmLogoBrowseBtn_ = nullptr;
     QDoubleSpinBox* watermarkLogoScaleSpin_ = nullptr;
     QComboBox* watermarkPosCombo_ = nullptr;
     QSpinBox* watermarkOpacitySpin_ = nullptr;

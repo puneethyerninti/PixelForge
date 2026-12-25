@@ -166,14 +166,16 @@ MainWindow::MainWindow(QWidget* parent)
     }
 
     outputDirEdit_->setText(settings.value("LastOutputDir", QString()).toString());
-    applyOptionsToUi(PresetManager::loadLastOptions());
+    // Always open with clean neutral defaults (no silent background upscaling/redaction/resize)
+    applyOptionsToUi(core::ProcessingOptions{});
 
     onFormatChanged();
     onResizeModeChanged();
+    updateSectionEnabledStates();
     lastCommittedSnapshot_ = EditorSnapshot{
         collectOptions(), redactionBoxes_, eraseStrokes_, perspectiveCorners_};
     updateUndoRedoActions();
-    statusBar()->showMessage(tr("Ready • Add/drop/paste (Ctrl+V) images • Hold Space to peek original."));
+    statusBar()->showMessage(tr("Ready • Clean defaults active • Add/drop/paste (Ctrl+V) images • Hold Space to peek original."));
 }
 
 MainWindow::~MainWindow() {
@@ -433,37 +435,18 @@ void MainWindow::setupUi() {
 
     auto* canvasBar = new QToolBar(centerPanel);
     canvasBar->setMovable(false);
-    canvasBar->setStyleSheet("QToolBar { background: #1A1D24; border: 1px solid #2D323D; border-radius: 6px; padding: 3px 6px; spacing: 4px; }");
+    auto* canvasBar2 = new QToolBar(centerPanel);
+    canvasBar2->setMovable(false);
 
-    auto* compareGroup = new QActionGroup(this);
-    splitModeAction_ = canvasBar->addAction(tr("Split"));
-    splitModeAction_->setCheckable(true);
-    splitModeAction_->setChecked(true);
-    compareGroup->addAction(splitModeAction_);
+    auto clearCanvasEditTools = [this]() {
+        const std::array<QAction*, 4> acts{cropToolAction_, redactToolAction_, eraseToolAction_, perspectiveToolAction_};
+        for (auto* a : acts) {
+            if (a && a->isChecked()) {
+                a->setChecked(false);
+            }
+        }
+    };
 
-    sideBySideAction_ = canvasBar->addAction(tr("Side-by-Side"));
-    sideBySideAction_->setCheckable(true);
-    compareGroup->addAction(sideBySideAction_);
-
-    connect(splitModeAction_, &QAction::triggered, this, [this]() {
-        previewWidget_->setCompareMode(CompareMode::SplitSlider);
-    });
-    connect(sideBySideAction_, &QAction::triggered, this, [this]() {
-        previewWidget_->setCompareMode(CompareMode::SideBySide);
-    });
-
-    peekOriginalAction_ = canvasBar->addAction(tr("Peek"));
-    peekOriginalAction_->setCheckable(true);
-    peekOriginalAction_->setToolTip(tr("Temporarily show original image (or hold Space)"));
-    connect(peekOriginalAction_, &QAction::toggled, this, [this](bool checked) {
-        previewWidget_->setPeekOriginal(checked);
-    });
-
-    canvasBar->addSeparator();
-
-    cropToolAction_ = canvasBar->addAction(tr("Crop"));
-    cropToolAction_->setCheckable(true);
-    cropToolAction_->setToolTip(tr("Interactive crop mode (C)"));
     auto syncCanvasToolButtons = [this](QAction* activeAct) {
         const std::array<QAction*, 4> acts{cropToolAction_, redactToolAction_, eraseToolAction_, perspectiveToolAction_};
         for (auto* a : acts) {
@@ -472,81 +455,132 @@ void MainWindow::setupUi() {
                 a->setChecked(false);
             }
         }
+        if (activeAct && peekOriginalAction_ && peekOriginalAction_->isChecked()) {
+            const QSignalBlocker b(peekOriginalAction_);
+            peekOriginalAction_->setChecked(false);
+            previewWidget_->setPeekOriginal(false);
+        }
         if (cropToolBtn_) { const QSignalBlocker b(cropToolBtn_); cropToolBtn_->setChecked(cropToolAction_ && cropToolAction_->isChecked()); }
         if (redactDrawBtn_) { const QSignalBlocker b(redactDrawBtn_); redactDrawBtn_->setChecked(redactToolAction_ && redactToolAction_->isChecked()); }
         if (eraseToolBtn_) { const QSignalBlocker b(eraseToolBtn_); eraseToolBtn_->setChecked(eraseToolAction_ && eraseToolAction_->isChecked()); }
         if (perspectiveToolBtn_) { const QSignalBlocker b(perspectiveToolBtn_); perspectiveToolBtn_->setChecked(perspectiveToolAction_ && perspectiveToolAction_->isChecked()); }
     };
-    connect(cropToolAction_, &QAction::toggled, this, [this, syncCanvasToolButtons](bool checked) {
-        previewWidget_->setCropMode(checked);
-        if (checked) syncCanvasToolButtons(cropToolAction_);
-        else syncCanvasToolButtons(nullptr);
+
+    auto* compareGroup = new QActionGroup(this);
+    splitModeAction_ = canvasBar->addAction(tr("Split"));
+    splitModeAction_->setCheckable(true);
+    splitModeAction_->setChecked(true);
+    splitModeAction_->setToolTip(tr("Drag vertical divider: Left = Before (Original), Right = After (Edited)"));
+    compareGroup->addAction(splitModeAction_);
+
+    sideBySideAction_ = canvasBar->addAction(tr("Side-by-Side"));
+    sideBySideAction_->setCheckable(true);
+    sideBySideAction_->setToolTip(tr("Show Original (Left) and Edited (Right) side-by-side"));
+    compareGroup->addAction(sideBySideAction_);
+
+    connect(splitModeAction_, &QAction::triggered, this, [this, clearCanvasEditTools]() {
+        clearCanvasEditTools();
+        if (peekOriginalAction_ && peekOriginalAction_->isChecked()) {
+            const QSignalBlocker b(peekOriginalAction_);
+            peekOriginalAction_->setChecked(false);
+            previewWidget_->setPeekOriginal(false);
+        }
+        previewWidget_->setCompareMode(CompareMode::SplitSlider);
+    });
+    connect(sideBySideAction_, &QAction::triggered, this, [this, clearCanvasEditTools]() {
+        clearCanvasEditTools();
+        if (peekOriginalAction_ && peekOriginalAction_->isChecked()) {
+            const QSignalBlocker b(peekOriginalAction_);
+            peekOriginalAction_->setChecked(false);
+            previewWidget_->setPeekOriginal(false);
+        }
+        previewWidget_->setCompareMode(CompareMode::SideBySide);
     });
 
-    redactToolAction_ = canvasBar->addAction(tr("Redact"));
+    peekOriginalAction_ = canvasBar->addAction(tr("Peek Original"));
+    peekOriginalAction_->setCheckable(true);
+    peekOriginalAction_->setToolTip(tr("Temporarily show original image (or hold Space)"));
+    connect(peekOriginalAction_, &QAction::toggled, this, [this, clearCanvasEditTools](bool checked) {
+        if (checked) {
+            clearCanvasEditTools();
+        }
+        previewWidget_->setPeekOriginal(checked);
+    });
+
+    canvasBar->addSeparator();
+
+    cropToolAction_ = canvasBar->addAction(tr("Crop (C)"));
+    cropToolAction_->setCheckable(true);
+    cropToolAction_->setToolTip(tr("Interactive crop mode (C)"));
+    connect(cropToolAction_, &QAction::toggled, this, [this, syncCanvasToolButtons](bool checked) {
+        if (checked) syncCanvasToolButtons(cropToolAction_);
+        else syncCanvasToolButtons(nullptr);
+        previewWidget_->setCropMode(checked);
+    });
+
+    redactToolAction_ = canvasBar->addAction(tr("Redact (R)"));
     redactToolAction_->setCheckable(true);
     redactToolAction_->setToolTip(tr("Draw privacy blur/pixelate boxes (R)"));
     connect(redactToolAction_, &QAction::toggled, this, [this, syncCanvasToolButtons](bool checked) {
-        previewWidget_->setRedactMode(checked);
         if (checked) syncCanvasToolButtons(redactToolAction_);
         else syncCanvasToolButtons(nullptr);
+        previewWidget_->setRedactMode(checked);
     });
 
-    eraseToolAction_ = canvasBar->addAction(tr("Eraser"));
+    eraseToolAction_ = canvasBar->addAction(tr("Eraser (E)"));
     eraseToolAction_->setCheckable(true);
     eraseToolAction_->setToolTip(tr("Magic Spot Healing & Object Eraser Brush (E)"));
     connect(eraseToolAction_, &QAction::toggled, this, [this, syncCanvasToolButtons](bool checked) {
-        previewWidget_->setEraseMode(checked);
         if (checked) syncCanvasToolButtons(eraseToolAction_);
         else syncCanvasToolButtons(nullptr);
+        previewWidget_->setEraseMode(checked);
     });
 
-    perspectiveToolAction_ = canvasBar->addAction(tr("Perspective"));
+    perspectiveToolAction_ = canvasBar2->addAction(tr("Perspective (P)"));
     perspectiveToolAction_->setCheckable(true);
     perspectiveToolAction_->setToolTip(tr("4-Corner Document / Sign Deskew (P)"));
     connect(perspectiveToolAction_, &QAction::toggled, this, [this, syncCanvasToolButtons](bool checked) {
-        previewWidget_->setPerspectiveMode(checked);
         if (checked) syncCanvasToolButtons(perspectiveToolAction_);
         else syncCanvasToolButtons(nullptr);
+        previewWidget_->setPerspectiveMode(checked);
     });
 
-    gridOverlayAction_ = canvasBar->addAction(tr("Grid"));
+    gridOverlayAction_ = canvasBar2->addAction(tr("Grid"));
     gridOverlayAction_->setCheckable(true);
     gridOverlayAction_->setToolTip(tr("Toggle Rule-of-Thirds alignment grid"));
     connect(gridOverlayAction_, &QAction::toggled, this, [this](bool checked) {
         previewWidget_->setGridOverlay(checked);
     });
 
-    canvasBar->addSeparator();
-
-    auto* copyOutAct = canvasBar->addAction(tr("Copy"));
+    auto* copyOutAct = canvasBar2->addAction(tr("Copy Result"));
     copyOutAct->setToolTip(tr("Copy processed image to clipboard (Ctrl+C)"));
     connect(copyOutAct, &QAction::triggered, this, &MainWindow::onCopyProcessedToClipboard);
 
-    canvasBar->addSeparator();
+    canvasBar2->addSeparator();
 
-    auto* zoomOutAct = canvasBar->addAction(tr("-"));
+    auto* zoomOutAct = canvasBar2->addAction(tr("Zoom -"));
     zoomOutAct->setToolTip(tr("Zoom out"));
     connect(zoomOutAct, &QAction::triggered, this, [this]() {
         previewWidget_->zoomBy(1.0 / 1.2);
     });
-    auto* zoomFitAct = canvasBar->addAction(tr("Fit"));
+    auto* zoomFitAct = canvasBar2->addAction(tr("Fit"));
     zoomFitAct->setToolTip(tr("Fit image to canvas (0)"));
     connect(zoomFitAct, &QAction::triggered, this, [this]() {
         previewWidget_->setZoomFit();
     });
-    auto* zoom100Act = canvasBar->addAction(tr("100%"));
+    auto* zoom100Act = canvasBar2->addAction(tr("100%"));
     zoom100Act->setToolTip(tr("Actual pixel size (1)"));
     connect(zoom100Act, &QAction::triggered, this, [this]() {
         previewWidget_->setZoomActual();
     });
-    auto* zoomInAct = canvasBar->addAction(tr("+"));
+    auto* zoomInAct = canvasBar2->addAction(tr("Zoom +"));
     zoomInAct->setToolTip(tr("Zoom in"));
     connect(zoomInAct, &QAction::triggered, this, [this]() {
         previewWidget_->zoomBy(1.2);
     });
 
     centerLayout->addWidget(canvasBar);
+    centerLayout->addWidget(canvasBar2);
 
     previewWidget_ = new ComparisonPreviewWidget(centerPanel);
     connect(previewWidget_, &ComparisonPreviewWidget::cropRectEdited,
@@ -1035,7 +1069,7 @@ void MainWindow::setupUi() {
     colorFxLayout->addWidget(fxGroup);
     colorFxLayout->addStretch();
     colorFxScroll->setWidget(colorFxTab);
-    inspectorTabs_->addTab(colorFxScroll, tr("Color & FX"));
+    inspectorTabs_->addTab(colorFxScroll, tr("Color + FX"));
 
     // TAB 4: AI STUDIO, BACKGROUND REPLACEMENT, MAGIC ERASER & PRIVACY REDACT
     auto* aiScroll = new QScrollArea();
@@ -1047,7 +1081,8 @@ void MainWindow::setupUi() {
     aiTabLayout->setSpacing(10);
 
     auto* gpuRow = new QHBoxLayout();
-    useGpuAiCheck_ = new QCheckBox(tr("DirectML GPU AI Acceleration (Windows GPU / Auto CPU fallback)"));
+    useGpuAiCheck_ = new QCheckBox(tr("GPU AI Acceleration (DirectML)"));
+    useGpuAiCheck_->setToolTip(tr("Use Windows DirectML GPU for ONNX inference with automatic CPU fallback"));
     useGpuAiCheck_->setChecked(core::AiEngine::isDirectMlSupported());
     useGpuAiCheck_->setEnabled(core::AiEngine::isDirectMlSupported());
     connect(useGpuAiCheck_, &QCheckBox::toggled, this, &MainWindow::onOptionsChanged);
@@ -1110,10 +1145,10 @@ void MainWindow::setupUi() {
     cutoutBgImageEdit_ = new QLineEdit();
     cutoutBgImageEdit_->setPlaceholderText(tr("Choose background image..."));
     connect(cutoutBgImageEdit_, &QLineEdit::textChanged, this, &MainWindow::onOptionsChanged);
-    auto* bgBrowseBtn = new QPushButton(tr("Browse..."));
-    connect(bgBrowseBtn, &QPushButton::clicked, this, &MainWindow::onBrowseCutoutBgImage);
+    cutoutBgBrowseBtn_ = new QPushButton(tr("Browse..."));
+    connect(cutoutBgBrowseBtn_, &QPushButton::clicked, this, &MainWindow::onBrowseCutoutBgImage);
     bgImgRow->addWidget(cutoutBgImageEdit_, 1);
-    bgImgRow->addWidget(bgBrowseBtn);
+    bgImgRow->addWidget(cutoutBgBrowseBtn_);
     cutoutForm->addRow(tr("Custom BG:"), bgImgRow);
 
     cutoutInsetSpin_ = new QSpinBox();
@@ -1438,20 +1473,8 @@ void MainWindow::setupUi() {
     perspLayout->addLayout(perspRow);
     transformLayout->addWidget(perspGroup);
 
-    transformLayout->addStretch();
-    transformScroll->setWidget(transformTab);
-    inspectorTabs_->addTab(transformScroll, tr("Transform"));
-
-    // TAB 3: STUDIO & BRAND (CANVAS PAD & WATERMARK)
-    auto* studioScroll = new QScrollArea();
-    studioScroll->setWidgetResizable(true);
-    studioScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    auto* studioTab = new QWidget();
-    auto* studioLayout = new QVBoxLayout(studioTab);
-    studioLayout->setContentsMargins(10, 10, 10, 10);
-    studioLayout->setSpacing(10);
-
-    auto* padGroup = new QGroupBox(tr("Smart Canvas Framing (E-Commerce / Social)"), studioTab);
+    // Canvas Pad & Batch Watermark placed inside Transform tab so all 5 inspector tabs fit with zero overflow
+    auto* padGroup = new QGroupBox(tr("Smart Canvas Framing (E-Commerce / Social)"), transformTab);
     auto* padForm = new QFormLayout(padGroup);
     padForm->setSpacing(8);
 
@@ -1477,12 +1500,7 @@ void MainWindow::setupUi() {
     padBgModeCombo_ = new QComboBox();
     padBgModeCombo_->addItem(tr("Solid Color"), static_cast<int>(core::PadBackgroundMode::SolidColor));
     padBgModeCombo_->addItem(tr("Blurred Photo Backdrop"), static_cast<int>(core::PadBackgroundMode::BlurredPhoto));
-    connect(padBgModeCombo_, &QComboBox::currentIndexChanged, this, [this]() {
-        padColorBtn_->setEnabled(
-            static_cast<core::PadBackgroundMode>(padBgModeCombo_->currentData().toInt()) ==
-            core::PadBackgroundMode::SolidColor);
-        onOptionsChanged();
-    });
+    connect(padBgModeCombo_, &QComboBox::currentIndexChanged, this, &MainWindow::onOptionsChanged);
     padForm->addRow(tr("Backdrop:"), padBgModeCombo_);
 
     padColorBtn_ = new QPushButton(tr("Choose Solid Color..."));
@@ -1490,9 +1508,9 @@ void MainWindow::setupUi() {
     connect(padColorBtn_, &QPushButton::clicked, this, &MainWindow::onPickPadColor);
     padForm->addRow(tr("Color:"), padColorBtn_);
 
-    studioLayout->addWidget(padGroup);
+    transformLayout->addWidget(padGroup);
 
-    auto* wmGroup = new QGroupBox(tr("Batch Watermark (Text && PNG Logo)"), studioTab);
+    auto* wmGroup = new QGroupBox(tr("Batch Watermark (Text && PNG Logo)"), transformTab);
     auto* wmForm = new QFormLayout(wmGroup);
     wmForm->setSpacing(8);
 
@@ -1515,10 +1533,10 @@ void MainWindow::setupUi() {
     watermarkLogoEdit_ = new QLineEdit();
     watermarkLogoEdit_->setPlaceholderText(tr("Optional transparent PNG logo..."));
     connect(watermarkLogoEdit_, &QLineEdit::textChanged, this, &MainWindow::onOptionsChanged);
-    auto* wmLogoBtn = new QPushButton(tr("Browse..."));
-    connect(wmLogoBtn, &QPushButton::clicked, this, &MainWindow::onBrowseWatermarkLogo);
+    wmLogoBrowseBtn_ = new QPushButton(tr("Browse..."));
+    connect(wmLogoBrowseBtn_, &QPushButton::clicked, this, &MainWindow::onBrowseWatermarkLogo);
     wmLogoRow->addWidget(watermarkLogoEdit_, 1);
-    wmLogoRow->addWidget(wmLogoBtn);
+    wmLogoRow->addWidget(wmLogoBrowseBtn_);
     wmForm->addRow(tr("Logo File:"), wmLogoRow);
 
     watermarkLogoScaleSpin_ = new QDoubleSpinBox();
@@ -1559,10 +1577,10 @@ void MainWindow::setupUi() {
     connect(watermarkColorBtn_, &QPushButton::clicked, this, &MainWindow::onPickWatermarkColor);
     wmForm->addRow(tr("Color:"), watermarkColorBtn_);
 
-    studioLayout->addWidget(wmGroup);
-    studioLayout->addStretch();
-    studioScroll->setWidget(studioTab);
-    inspectorTabs_->addTab(studioScroll, tr("Studio"));
+    transformLayout->addWidget(wmGroup);
+    transformLayout->addStretch();
+    transformScroll->setWidget(transformTab);
+    inspectorTabs_->addTab(transformScroll, tr("Transform"));
 
     // --- Action Buttons & Progress ---
     auto* actionCard = new QFrame(rightPanel);
@@ -1625,7 +1643,8 @@ void MainWindow::reloadPresetCombo(const QString& selectName) {
     const QSignalBlocker blocker(presetCombo_);
     presets_ = PresetManager::loadAllPresets();
     presetCombo_->clear();
-    presetCombo_->addItem(tr("Custom Settings"));
+    presetCombo_->addItem(tr("Clean Default (Untouched Original)"));
+    presetCombo_->addItem(tr("Restore Last Session"), QStringLiteral("__RESTORE_LAST__"));
 
     int targetIdx = 0;
     for (std::size_t i = 0; i < presets_.size(); ++i) {
@@ -1633,20 +1652,41 @@ void MainWindow::reloadPresetCombo(const QString& selectName) {
         const QString label = p.builtIn ? p.name : (tr("[User] ") + p.name);
         presetCombo_->addItem(label, p.name);
         if (!selectName.isEmpty() && p.name == selectName) {
-            targetIdx = static_cast<int>(i) + 1;
+            targetIdx = static_cast<int>(i) + 2;
         }
     }
     presetCombo_->setCurrentIndex(targetIdx);
-    deletePresetBtn_->setEnabled(targetIdx > 0 && !presets_[static_cast<std::size_t>(targetIdx - 1)].builtIn);
+    deletePresetBtn_->setEnabled(targetIdx >= 2 && !presets_[static_cast<std::size_t>(targetIdx - 2)].builtIn);
 }
 
 void MainWindow::onPresetSelected(int index) {
-    if (index <= 0 || index - 1 >= static_cast<int>(presets_.size())) {
+    if (index <= 0) {
         deletePresetBtn_->setEnabled(false);
         return;
     }
 
-    const auto& preset = presets_[static_cast<std::size_t>(index - 1)];
+    if (index == 1 && presetCombo_->itemData(index).toString() == QStringLiteral("__RESTORE_LAST__")) {
+        deletePresetBtn_->setEnabled(false);
+        if (!applyingHistory_) {
+            pushUndoState(lastCommittedSnapshot_.options, lastCommittedSnapshot_.redactionBoxes,
+                          lastCommittedSnapshot_.eraseStrokes, lastCommittedSnapshot_.perspectiveCorners);
+        }
+        applyingPreset_ = true;
+        applyOptionsToUi(PresetManager::loadLastOptions());
+        applyingPreset_ = false;
+        lastCommittedSnapshot_ = EditorSnapshot{
+            collectOptions(), redactionBoxes_, eraseStrokes_, perspectiveCorners_};
+        schedulePreview();
+        return;
+    }
+
+    const int presetIdx = index - 2;
+    if (presetIdx < 0 || presetIdx >= static_cast<int>(presets_.size())) {
+        deletePresetBtn_->setEnabled(false);
+        return;
+    }
+
+    const auto& preset = presets_[static_cast<std::size_t>(presetIdx)];
     deletePresetBtn_->setEnabled(!preset.builtIn);
 
     if (!applyingHistory_) {
@@ -1853,10 +1893,8 @@ void MainWindow::applyOptionsToUi(const core::ProcessingOptions& opts) {
     const int upIdx = aiUpscaleFactorCombo_->findData(opts.aiUpscale.scaleFactor);
     if (upIdx >= 0) aiUpscaleFactorCombo_->setCurrentIndex(upIdx);
 
+    redactEnabledCheck_->setChecked(opts.redaction.enabled);
     redactAutoFacesCheck_->setChecked(opts.redaction.autoRedactFaces);
-    if (opts.redaction.autoRedactFaces) {
-        redactEnabledCheck_->setChecked(true);
-    }
     const int rsIdx = redactStyleCombo_->findData(static_cast<int>(opts.redaction.style));
     if (rsIdx >= 0) redactStyleCombo_->setCurrentIndex(rsIdx);
     redactStrengthSpin_->setValue(std::clamp(opts.redaction.strength, 4, 64));
@@ -1922,6 +1960,7 @@ void MainWindow::applyOptionsToUi(const core::ProcessingOptions& opts) {
     onFormatChanged();
     onResizeModeChanged();
     updateCropControlsEnabledState();
+    updateSectionEnabledStates();
 }
 
 void MainWindow::updateColorSwatchButton(QPushButton* btn, const QColor& color) {
@@ -2570,6 +2609,7 @@ void MainWindow::onOptionsChanged() {
     if (!uiInitialized_) {
         return;
     }
+    updateSectionEnabledStates();
     if (!applyingHistory_) {
         pushUndoState(lastCommittedSnapshot_.options, lastCommittedSnapshot_.redactionBoxes,
                       lastCommittedSnapshot_.eraseStrokes, lastCommittedSnapshot_.perspectiveCorners);
@@ -2582,6 +2622,62 @@ void MainWindow::onOptionsChanged() {
         deletePresetBtn_->setEnabled(false);
     }
     schedulePreview();
+}
+
+void MainWindow::updateSectionEnabledStates() {
+    // AI Background Studio controls
+    const bool cutOn = cutoutEnabledCheck_->isChecked();
+    const bool isNeuralCut = cutoutEngineCombo_->currentData().toBool();
+    const auto bgMode = static_cast<core::CutoutBackgroundMode>(cutoutBgModeCombo_->currentData().toInt());
+    cutoutEngineCombo_->setEnabled(cutOn);
+    cutoutBgModeCombo_->setEnabled(cutOn);
+    cutoutFeatherSpin_->setEnabled(cutOn);
+    cutoutInsetSpin_->setEnabled(cutOn && !isNeuralCut);
+    cutoutItersSpin_->setEnabled(cutOn && !isNeuralCut);
+    cutoutBlurSpin_->setEnabled(cutOn && bgMode == core::CutoutBackgroundMode::PortraitBokeh);
+    cutoutRelightSpin_->setEnabled(cutOn);
+    cutoutColor1Btn_->setEnabled(cutOn && (bgMode == core::CutoutBackgroundMode::SolidBackdrop ||
+                                           bgMode == core::CutoutBackgroundMode::GradientBackdrop ||
+                                           bgMode == core::CutoutBackgroundMode::CustomImage));
+    cutoutColor2Btn_->setEnabled(cutOn && bgMode == core::CutoutBackgroundMode::GradientBackdrop);
+    cutoutBgImageEdit_->setEnabled(cutOn && bgMode == core::CutoutBackgroundMode::CustomImage);
+    if (cutoutBgBrowseBtn_) cutoutBgBrowseBtn_->setEnabled(cutOn && bgMode == core::CutoutBackgroundMode::CustomImage);
+
+    // AI Upscale
+    aiUpscaleFactorCombo_->setEnabled(aiUpscaleCheck_->isChecked());
+
+    // Magic Eraser (always allow adjusting brush size before painting)
+    eraseBrushSpin_->setEnabled(true);
+
+    // Privacy Redaction
+    const bool redOn = redactEnabledCheck_->isChecked();
+    redactAutoFacesCheck_->setEnabled(redOn);
+    redactStyleCombo_->setEnabled(redOn);
+    redactStrengthSpin_->setEnabled(redOn);
+
+    // Canvas Framing Pad
+    const bool padOn = padEnabledCheck_->isChecked();
+    padAspectCombo_->setEnabled(padOn);
+    padPercentSpin_->setEnabled(padOn);
+    padBgModeCombo_->setEnabled(padOn);
+    padColorBtn_->setEnabled(padOn &&
+        static_cast<core::PadBackgroundMode>(padBgModeCombo_->currentData().toInt()) ==
+        core::PadBackgroundMode::SolidColor);
+
+    // Watermark
+    const bool wmOn = watermarkEnabledCheck_->isChecked();
+    const auto wmMode = static_cast<core::WatermarkMode>(watermarkModeCombo_->currentData().toInt());
+    const bool wmHasText = (wmMode == core::WatermarkMode::Text || wmMode == core::WatermarkMode::TextAndLogo);
+    const bool wmHasLogo = (wmMode == core::WatermarkMode::ImageLogo || wmMode == core::WatermarkMode::TextAndLogo);
+    watermarkModeCombo_->setEnabled(wmOn);
+    watermarkTextEdit_->setEnabled(wmOn && wmHasText);
+    watermarkSizeSpin_->setEnabled(wmOn && wmHasText);
+    watermarkColorBtn_->setEnabled(wmOn && wmHasText);
+    watermarkLogoEdit_->setEnabled(wmOn && wmHasLogo);
+    if (wmLogoBrowseBtn_) wmLogoBrowseBtn_->setEnabled(wmOn && wmHasLogo);
+    watermarkLogoScaleSpin_->setEnabled(wmOn && wmHasLogo);
+    watermarkPosCombo_->setEnabled(wmOn);
+    watermarkOpacitySpin_->setEnabled(wmOn);
 }
 
 void MainWindow::pushUndoState(const core::ProcessingOptions& prevOptions,
@@ -2875,8 +2971,8 @@ void MainWindow::updateStatsComparison(const core::ProcessedImage& processed) {
     }
 
     previewWidget_->setLabels(
-        tr("BEFORE %1×%2").arg(orig.width).arg(orig.height),
-        tr("AFTER %1×%2").arg(out.width).arg(out.height));
+        tr("◀ BEFORE (%1×%2)").arg(orig.width).arg(orig.height),
+        tr("AFTER (%1×%2) ▶").arg(out.width).arg(out.height));
 }
 
 void MainWindow::onSaveCurrent() {
