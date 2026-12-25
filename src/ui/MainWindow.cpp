@@ -137,6 +137,7 @@ MainWindow::MainWindow(QWidget* parent)
     setupUi();
     setupShortcuts();
     installWheelGuard(this);
+    uiInitialized_ = true;
 
     previewDebounceTimer_.setSingleShot(true);
     previewDebounceTimer_.setInterval(120);
@@ -1393,10 +1394,12 @@ void MainWindow::setupUi() {
     cropHSpin_ = new QSpinBox();
     for (auto* spin : {cropXSpin_, cropYSpin_, cropWSpin_, cropHSpin_}) {
         spin->setRange(0, 16384);
-        connect(spin, &QSpinBox::valueChanged, this, &MainWindow::onCropSpinChanged);
     }
     cropWSpin_->setMinimum(1);
     cropHSpin_->setMinimum(1);
+    for (auto* spin : {cropXSpin_, cropYSpin_, cropWSpin_, cropHSpin_}) {
+        connect(spin, &QSpinBox::valueChanged, this, &MainWindow::onCropSpinChanged);
+    }
 
     auto* xyRow = new QHBoxLayout();
     xyRow->addWidget(new QLabel("X:"));
@@ -2564,6 +2567,9 @@ void MainWindow::onApplyAspectPreset(double aspectWidth, double aspectHeight) {
 }
 
 void MainWindow::onOptionsChanged() {
+    if (!uiInitialized_) {
+        return;
+    }
     if (!applyingHistory_) {
         pushUndoState(lastCommittedSnapshot_.options, lastCommittedSnapshot_.redactionBoxes,
                       lastCommittedSnapshot_.eraseStrokes, lastCommittedSnapshot_.perspectiveCorners);

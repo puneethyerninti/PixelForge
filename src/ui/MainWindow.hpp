@@ -166,6 +166,7 @@ private:
     std::shared_ptr<core::ProcessingStageCache> previewStageCache_;
     std::shared_ptr<std::mutex> stageCacheMutex_;
     std::vector<ProcessingPreset> presets_;
+    bool uiInitialized_ = false;
     bool applyingPreset_ = false;
     bool applyingHistory_ = false;
     std::vector<EditorSnapshot> undoStack_;
