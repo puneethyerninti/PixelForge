@@ -1,0 +1,38 @@
+# Build & packaging outputs
+build/
+build-*/
+out/
+dist/
+_CPack_Packages/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+*.dir/
+
+# Package manager caches
+vcpkg_installed/
+.vcpkg/
+
+# Compilers, debuggers & IDE files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+*.filters
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.tlog
+
+# Logs & OS artifacts
+*.log
+Testing/
+.DS_Store
+Thumbs.db
+Desktop.ini

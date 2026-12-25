@@ -1,0 +1,26 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "pixelforge",
+  "version-string": "1.2.0",
+  "description": "Cross-platform desktop image processing application using C++20, Qt 6 Widgets, and OpenCV",
+  "dependencies": [
+    {
+      "name": "opencv4",
+      "default-features": false,
+      "features": [
+        "jpeg",
+        "png",
+        "webp"
+      ]
+    }
+  ],
+  "features": {
+    "qt": {
+      "description": "Install Qt 6 via vcpkg instead of an external Qt installation",
+      "dependencies": [
+        "qtbase"
+      ]
+    }
+  },
+  "builtin-baseline": "4a8137c3f270e790e83bf168ca4e7ddd3833e27e"
+}
